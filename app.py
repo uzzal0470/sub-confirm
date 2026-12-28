@@ -50,6 +50,12 @@ ALLOWED_MIME = ("image/jpeg", "image/png", "image/webp")
 DEFAULT_MODEL = "gemini-helium"            # current stable Gemini 4 flash-class model (Google AI Studio)
 GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
+# The one channel the gate accepts. Env vars override, but the default is locked
+# to this channel so a screenshot from any other channel always fails.
+DEFAULT_CHANNEL_NAME = "Uzzal X Cheats"
+DEFAULT_CHANNEL_HANDLE = "@uzzalxcheats"
+DEFAULT_CHANNEL_URL = "https://www.youtube.com/@uzzalxcheats"
+
 CSP = (
     "default-src 'self'; "
     "script-src 'self' https://cdn.jsdelivr.net; "
@@ -77,9 +83,9 @@ def env(name: str, default: str = "") -> str:
 
 
 def get_settings() -> dict:
-    channel_name = env("CHANNEL_NAME", "").strip()
-    channel_handle = env("CHANNEL_HANDLE", "").strip()
-    channel_url = env("CHANNEL_URL", "https://www.youtube.com").strip()
+    channel_name = env("CHANNEL_NAME", DEFAULT_CHANNEL_NAME).strip() or DEFAULT_CHANNEL_NAME
+    channel_handle = env("CHANNEL_HANDLE", DEFAULT_CHANNEL_HANDLE).strip() or DEFAULT_CHANNEL_HANDLE
+    channel_url = env("CHANNEL_URL", DEFAULT_CHANNEL_URL).strip() or DEFAULT_CHANNEL_URL
     channel_configured = bool(channel_name or channel_handle)
     want_match = env("REQUIRE_CHANNEL_MATCH", "1").strip() != "0"
     try:
@@ -94,7 +100,7 @@ def get_settings() -> dict:
     session_hours = max(0.1, min(24 * 30, session_hours))
     return {
         "site_name": env("SITE_NAME", "Link Vault").strip() or "Link Vault",
-        "channel_name": channel_name or "My YouTube Channel",
+        "channel_name": channel_name,
         "channel_handle": channel_handle,
         "channel_url": channel_url,
         "channel_configured": channel_configured,
@@ -486,14 +492,21 @@ SUBSCRIPTION EVIDENCE (subscribed = true) — at least one must be clearly visib
 NOT EVIDENCE (subscribed = false):
 - The channel page still shows the red "Subscribe" button — that means NOT subscribed.
 - The screenshot is not from YouTube at all.
-- The screenshot shows a different channel than the target.
+- The screenshot shows a different channel than the target. Subscribing to ANY other channel does NOT
+  count, even if its name, thumbnail or @handle looks similar to the target, and even if the "Subscribed"
+  button is clearly visible on that other channel.
 - Blurry, cropped, obviously edited or ambiguous screenshots where the subscribed state cannot be confirmed.
   If you are unsure, return subscribed=false with a low confidence.
 
 CHANNEL MATCH (channel_matched):
-- true only when the TARGET channel's name or @handle is legible in the screenshot and matches the target
-  (ignore case, spacing and small spelling differences; read any language or script).
-- false when the channel identity is not legible or belongs to a different channel.
+- true ONLY when the TARGET channel's name AND/OR @handle (or channel URL) is legible in the screenshot
+  and belongs to the target channel (ignore case, spacing and small spelling differences; read any
+  language or script). The visible @handle is the strongest signal — compare it character by character
+  with the target handle.
+- false when the channel identity is not legible, OR when the screenshot belongs to any other channel
+  (a different @handle, a different channel name, a different channel page).
+- If channel_matched is false, subscribed MUST also be false and the reason must tell the visitor this
+  screenshot is from a different channel and they must subscribe to the target channel instead.
 
 CONFIDENCE: integer 0-100 measuring how certain you are of the overall verdict from visible evidence only.
 EVIDENCE: one short sentence quoting the exact on-screen text or element you relied on, or what was missing.
@@ -600,6 +613,35 @@ def call_gemini_verify(image_bytes: bytes, mime: str) -> dict:
         raise AiUnavailable(f"gemini returned non-JSON: {text[:160]!r}") from exc
     if not isinstance(verdict, dict):
         raise AiUnavailable("gemini returned a non-object JSON value")
+    return verdict
+
+
+HANDLE_RE = re.compile(r"@([A-Za-z0-9._-]{3,})")
+
+
+def visible_handles(text: str) -> list[str]:
+    """Every @handle legible in the model's visible_channel string, lowercased, without '@'."""
+    return sorted({m.group(1).lower() for m in HANDLE_RE.finditer(text or "")})
+
+
+def apply_channel_guard(verdict: dict, s: dict) -> dict:
+    """Deterministic backstop: if the screenshot plainly shows a different @handle than the
+    target, the verdict cannot pass on channel match no matter what the model claimed."""
+    if not s["require_channel_match"]:
+        return verdict
+    target = (s["channel_handle"] or "").lstrip("@").lower()
+    seen = visible_handles(verdict["visible_channel"])
+    if target and seen and target not in seen:
+        verdict["channel_matched"] = False
+        verdict["subscribed"] = False
+        verdict["evidence"] = (
+            f"Handle in screenshot: {', '.join('@' + h for h in seen)} — "
+            f"target channel is {s['channel_name']} ({s['channel_handle']})."
+        )
+        verdict["reason"] = (
+            f"This screenshot is from a different channel — subscribe to {s['channel_name']} "
+            f"({s['channel_handle']}) and upload a fresh screenshot."
+        )
     return verdict
 
 
@@ -756,7 +798,7 @@ def api_verify():
         )
 
     s = get_settings()
-    verdict = coerce_verdict(raw)
+    verdict = apply_channel_guard(coerce_verdict(raw), s)
     passes_channel = verdict["channel_matched"] or not s["require_channel_match"]
     passed = (
         verdict["is_youtube_screenshot"]

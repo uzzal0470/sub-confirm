@@ -180,6 +180,31 @@ class VaultTests(unittest.TestCase):
         self.assertFalse(body["verified"])
         self.assertFalse(body["checks"]["channel_matched"])
 
+    def test_other_channel_handle_forced_fail(self):
+        verdict = dict(GOOD_VERDICT, visible_channel="Some Other Creator (@someoneelse)", channel_matched=True, subscribed=True)
+        with mock.patch.object(vault, "call_gemini_verify", return_value=verdict):
+            res = self.upload()
+        body = res.get_json()
+        self.assertFalse(body["verified"])
+        self.assertFalse(body["checks"]["channel_matched"])
+        self.assertFalse(body["checks"]["subscribed"])
+        self.assertIn("@testchannel", body["reason"])
+        self.assertIn("@someoneelse", body["evidence"])
+
+    def test_target_handle_in_visible_channel_still_passes(self):
+        verdict = dict(GOOD_VERDICT, visible_channel="Test Channel (@testchannel)")
+        with mock.patch.object(vault, "call_gemini_verify", return_value=verdict):
+            res = self.upload()
+        self.assertTrue(res.get_json()["verified"])
+
+    def test_default_channel_is_locked(self):
+        with mock.patch.dict(os.environ, {"CHANNEL_NAME": "", "CHANNEL_HANDLE": "", "CHANNEL_URL": ""}):
+            s = vault.get_settings()
+        self.assertEqual(s["channel_name"], "Uzzal X Cheats")
+        self.assertEqual(s["channel_handle"], "@uzzalxcheats")
+        self.assertEqual(s["channel_url"], "https://www.youtube.com/@uzzalxcheats")
+        self.assertTrue(s["require_channel_match"])
+
     def test_non_youtube_screenshot_fails(self):
         with mock.patch.object(vault, "call_gemini_verify", return_value=dict(GOOD_VERDICT, is_youtube_screenshot=False)):
             res = self.upload()

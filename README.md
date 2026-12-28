@@ -62,9 +62,9 @@ python app.py     # → http://127.0.0.1:5000  , admin → http://127.0.0.1:5000
 | Variable | কী |
 |---|---|
 | `GEMINI_API_KEY` | Google AI Studio key — নিচে ধাপ ৩ |
-| `CHANNEL_NAME` | আপনার YouTube channel-এর নাম (screenshot-এ এই নামটাই খুঁজবে) |
-| `CHANNEL_HANDLE` | `@yourhandle` |
-| `CHANNEL_URL` | `https://www.youtube.com/@yourhandle` |
+| `CHANNEL_NAME` | আপনার YouTube channel-এর নাম (screenshot-এ এই নামটাই খুঁজবে) — default `Uzzal X Cheats` |
+| `CHANNEL_HANDLE` | `@uzzalxcheats` (default-ই এটাই locked) |
+| `CHANNEL_URL` | `https://www.youtube.com/@uzzalxcheats` (default) |
 | `ADMIN_TOKEN` | admin panel-এর password (লম্বা random string) |
 | `SECRET_KEY` | unlock cookie sign করার key (লম্বা random string) |
 
@@ -114,9 +114,9 @@ header `x-goog-api-key`, body-তে screenshot (`inlineData`) + strict system i
 
    ```
    GEMINI_API_KEY=...
-   CHANNEL_NAME=...
-   CHANNEL_HANDLE=@...
-   CHANNEL_URL=https://www.youtube.com/@...
+   CHANNEL_NAME=Uzzal X Cheats
+   CHANNEL_HANDLE=@uzzalxcheats
+   CHANNEL_URL=https://www.youtube.com/@uzzalxcheats
    ADMIN_TOKEN=...
    SECRET_KEY=...
    MIN_CONFIDENCE=70
@@ -167,6 +167,7 @@ Visitor → screenshot upload (browser-এ auto-compress: max 1400px JPEG q0.9, 
    → GET /api/links → link list
 ```
 
+- **অন্য channel-এর screenshot চলবে না:** target locked `@uzzalxcheats`-এ (`REQUIRE_CHANNEL_MATCH=1`)। Screenshot-এ অন্য কোনো `@handle` দেখা গেলে server নিজেই `channel_matched=false` করে দেয় (Gemini ভুল করলেও), আর prompt-এও স্পষ্ট বলা আছে অন্য channel-এর "Subscribed" বাটন গ্রহণযোগ্য না।
 - **Fail হলে** visitor দেখে: কোন check পাস/ফেল, AI confidence, AI-র দেওয়া evidence, আর কী করতে হবে।
 - **Cookie expire** হলে আবার verify করতে হবে। "Lock again" চাপলে cookie clear হয়।
 - **Admin API**: `GET/POST /api/admin/links`, `PUT/DELETE /api/admin/links/<id>`, header `X-Admin-Token`
@@ -178,9 +179,9 @@ Visitor → screenshot upload (browser-এ auto-compress: max 1400px JPEG q0.9, 
 |---|---|---|
 | `GEMINI_API_KEY` | — | **required** AI Studio key |
 | `GEMINI_MODEL` | `gemini-helium` | vision-capable Gemini model |
-| `CHANNEL_NAME` | — | channel name visitors must be subscribed to |
-| `CHANNEL_HANDLE` | — | `@handle` (shown in UI + checked in prompt) |
-| `CHANNEL_URL` | `https://www.youtube.com` | Subscribe button target |
+| `CHANNEL_NAME` | `Uzzal X Cheats` | channel name visitors must be subscribed to |
+| `CHANNEL_HANDLE` | `@uzzalxcheats` | `@handle` (shown in UI, checked in prompt, enforced on `visible_channel`) |
+| `CHANNEL_URL` | `https://www.youtube.com/@uzzalxcheats` | Subscribe button target |
 | `MIN_CONFIDENCE` | `70` | 0–100, minimum AI confidence to pass |
 | `REQUIRE_CHANNEL_MATCH` | `1` | `0` দিলে যেকোনো channel-এর subscribed screenshot চলবে |
 | `SESSION_HOURS` | `24` | unlock কত ঘণ্টা থাকবে |
