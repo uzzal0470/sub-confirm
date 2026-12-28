@@ -13,7 +13,6 @@
     scrollBar: $('scrollBar'),
     brandName: $('brandName'),
     subscribeBtn: $('subscribeBtn'),
-    chInitial: $('chInitial'),
     chName: $('chName'),
     chHandle: $('chHandle'),
     chLink: $('chLink'),
@@ -110,7 +109,6 @@
     const name = channel.name || 'YouTube Channel';
     els.chName.textContent = name;
     els.chHandle.textContent = channel.handle ? channel.handle : '';
-    els.chInitial.textContent = (name.trim()[0] || 'L').toUpperCase();
 
     const link = channel.url || 'https://www.youtube.com';
     els.subscribeBtn.href = link;

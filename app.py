@@ -106,7 +106,7 @@ def get_settings() -> dict:
         session_hours = 24.0
     session_hours = max(0.1, min(24 * 30, session_hours))
     return {
-        "site_name": env("SITE_NAME", "Link Vault").strip() or "Link Vault",
+        "site_name": env("SITE_NAME", "Uzzal X Cheats").strip() or "Uzzal X Cheats",
         "channel_name": channel_name,
         "channel_handle": channel_handle,
         "channel_url": channel_url,
@@ -748,8 +748,9 @@ def admin_redirect():
 
 @app.route("/favicon.ico", methods=["GET"])
 def favicon():
-    if (PUBLIC_DIR / "favicon.svg").exists():
-        return redirect("/favicon.svg", code=307)
+    for name, mime in (("favicon.ico", "image/x-icon"), ("favicon-32.png", "image/png")):
+        if (PUBLIC_DIR / name).exists():
+            return send_from_directory(str(PUBLIC_DIR), name, mimetype=mime)
     return ("", 204)
 
 

@@ -1,4 +1,4 @@
-# Link Vault 🔐
+# Uzzal X Cheats 🔐
 
 একটা **subscription-gated link vault**। মালিক (আপনি) admin panel থেকে link save করেন।
 যে কেউ link নিতে চাইলে আগে আপনার YouTube channel-এ **subscribe করার screenshot** upload করবে —
@@ -26,13 +26,17 @@ Website/
 ├─ public/                 # static frontend (Vercel CDN serve করে)
 │  ├─ index.html           # landing + verify + vault
 │  ├─ admin.html           # owner panel
-│  ├─ favicon.svg
+│  ├─ favicon.ico          # 16/32/48 channel logo (Uzzal X Cheats emblem)
+│  ├─ favicon-32.png
+│  ├─ apple-touch-icon.png
+│  ├─ icon-192.png · icon-512.png · site.webmanifest   # PWA icon + manifest
+│  ├─ img/logo.png · logo-256.png                      # header + channel card logo
 │  ├─ css/style.css
 │  └─ js/
 │     ├─ scene.js          # three.js 3D backdrop (crystal core, rings, nodes, particles)
 │     ├─ app.js            # visitor flow: upload → compress → verify → unlock → render
 │     └─ admin.js          # owner flow: token login → add/edit/delete links
-└─ tests/test_app.py       # 24টি in-process smoke test (fake Gemini verdict)
+└─ tests/test_app.py       # ৩৫টি in-process smoke test (fake Gemini verdict)
 ```
 
 ---
@@ -205,7 +209,7 @@ Visitor → screenshot upload (browser-এ auto-compress: max 1400px JPEG q0.9, 
 | `SESSION_HOURS` | `24` | unlock কত ঘণ্টা থাকবে |
 | `SECRET_KEY` | — | **Vercel-এ required**, cookie HMAC key |
 | `ADMIN_TOKEN` | — | **required**, admin panel password |
-| `SITE_NAME` | `Link Vault` | UI-তে দেখানো নাম |
+| `SITE_NAME` | `Uzzal X Cheats` | UI-তে দেখানো নাম |
 | `UPSTASH_REDIS_REST_URL/TOKEN` | — | persistent store (Vercel) |
 | `KV_REST_API_URL/TOKEN` | — | পুরোনো Vercel KV নাম (fallback) |
 | `LINKS_FILE` | `data/links.json` | local file store path |

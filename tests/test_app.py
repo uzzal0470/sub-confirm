@@ -95,6 +95,26 @@ class VaultTests(unittest.TestCase):
         self.assertEqual(body["min_confidence"], 70)
         self.assertTrue(body["require_channel_match"])
 
+    def test_brand_icon_assets_and_default_site_name(self):
+        with mock.patch.dict(os.environ, {"SITE_NAME": ""}):
+            body = self.client.get("/api/config").get_json()
+        self.assertEqual(body["site_name"], "Uzzal X Cheats")
+        for path, mime in (
+            ("/favicon.ico", "image/x-icon"),
+            ("/favicon-32.png", "image/png"),
+            ("/apple-touch-icon.png", "image/png"),
+            ("/icon-192.png", "image/png"),
+            ("/img/logo.png", "image/png"),
+            ("/site.webmanifest", "json"),
+        ):
+            res = self.client.get(path)
+            self.assertEqual(res.status_code, 200, path)
+            self.assertIn(mime, res.headers["Content-Type"], path)
+        html_text = self.client.get("/").get_data(as_text=True)
+        self.assertIn("/img/logo.png", html_text)
+        self.assertIn("/favicon.ico", html_text)
+        self.assertIn("Uzzal X Cheats", html_text)
+
     def test_health_and_unknown_route(self):
         self.assertEqual(self.client.get("/api/health").status_code, 200)
         res = self.client.get("/api/nope")

@@ -190,6 +190,16 @@ textarea {
   box-shadow: 0 8px 22px -8px rgba(139, 107, 255, 0.85);
 }
 
+.brand-logo {
+  flex: 0 0 auto;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  object-fit: cover;
+  border: 1px solid rgba(255, 207, 92, 0.35);
+  box-shadow: 0 8px 22px -8px rgba(255, 176, 48, 0.6);
+}
+
 .nav {
   display: flex;
   align-items: center;
@@ -628,12 +638,20 @@ textarea {
   height: 64px;
   margin-bottom: 16px;
   border-radius: 20px;
+  overflow: hidden;
   font-family: var(--font-display);
   font-weight: 800;
   font-size: 1.6rem;
   color: #05060f;
   background: linear-gradient(135deg, #4ee1ff, #8b6bff 55%, #ff5fd2);
   box-shadow: 0 12px 30px -12px rgba(139, 107, 255, 0.85);
+}
+
+.channel-avatar img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
 }
 
 .channel-card h3 {
