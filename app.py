@@ -1,0 +1,951 @@
+# language: Python 3.12+, file: app.py
+# runtime: Flask 3 — Vercel zero-config Python entrypoint (root `app.py`), or local `python app.py`
+# target: Link Vault — a URL vault that opens only after a YouTube-subscription screenshot
+#         is confirmed by the Gemini API (Google AI Studio key).
+#
+# *Vercel's Python runtime is serverless: the local filesystem is read-only except /tmp and
+#  /tmp is wiped on cold start. Links persist across deployments only when Upstash Redis
+#  (Vercel Marketplace) env vars are present; otherwise the store falls back to a JSON file
+#  (data/links.json locally, /tmp on Vercel).*
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+from flask import Flask, jsonify, make_response, redirect, request, send_from_directory
+
+try:  # local dev convenience; on Vercel env vars come from project settings
+    from dotenv import load_dotenv
+
+    load_dotenv(Path(__file__).resolve().parent / ".env")
+except Exception:  # python-dotenv missing is fine — env vars still work
+    pass
+
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
+ROOT = Path(__file__).resolve().parent
+PUBLIC_DIR = ROOT / "public"
+IS_VERCEL = bool(os.getenv("VERCEL"))
+
+COOKIE_NAME = "vault_pass"
+MAX_IMAGE_BYTES = 4 * 1024 * 1024          # stays under Vercel's ~4.5 MB function body cap
+MAX_REQUEST_BYTES = 5 * 1024 * 1024
+ALLOWED_MIME = ("image/jpeg", "image/png", "image/webp")
+DEFAULT_MODEL = "gemini-helium"            # current stable Gemini 4 flash-class model (Google AI Studio)
+GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+
+CSP = (
+    "default-src 'self'; "
+    "script-src 'self' https://cdn.jsdelivr.net; "
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+    "font-src 'self' https://fonts.gstatic.com data:; "
+    "img-src 'self' data: blob:; "
+    "connect-src 'self'; "
+    "frame-ancestors 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'"
+)
+
+app = Flask(__name__, static_folder=str(PUBLIC_DIR), static_url_path="")
+app.config["MAX_CONTENT_LENGTH"] = MAX_REQUEST_BYTES
+app.config["JSON_SORT_KEYS"] = False
+
+
+# ---------------------------------------------------------------------------
+# Settings (read per request so env changes / tests apply without a restart)
+# ---------------------------------------------------------------------------
+
+def env(name: str, default: str = "") -> str:
+    value = os.getenv(name)
+    return default if value is None or value == "" else value
+
+
+def get_settings() -> dict:
+    channel_name = env("CHANNEL_NAME", "").strip()
+    channel_handle = env("CHANNEL_HANDLE", "").strip()
+    channel_url = env("CHANNEL_URL", "https://www.youtube.com").strip()
+    channel_configured = bool(channel_name or channel_handle)
+    want_match = env("REQUIRE_CHANNEL_MATCH", "1").strip() != "0"
+    try:
+        min_conf = int(env("MIN_CONFIDENCE", "70"))
+    except ValueError:
+        min_conf = 70
+    min_conf = max(0, min(100, min_conf))
+    try:
+        session_hours = float(env("SESSION_HOURS", "24"))
+    except ValueError:
+        session_hours = 24.0
+    session_hours = max(0.1, min(24 * 30, session_hours))
+    return {
+        "site_name": env("SITE_NAME", "Link Vault").strip() or "Link Vault",
+        "channel_name": channel_name or "My YouTube Channel",
+        "channel_handle": channel_handle,
+        "channel_url": channel_url,
+        "channel_configured": channel_configured,
+        "require_channel_match": channel_configured and want_match,
+        "min_confidence": min_conf,
+        "session_hours": session_hours,
+        "model": env("GEMINI_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL,
+    }
+
+
+def signing_secret() -> str:
+    """HMAC key for visitor unlock tokens. On Vercel a real SECRET_KEY is mandatory."""
+    configured = env("SECRET_KEY")
+    if configured:
+        return configured
+    return "local-dev-insecure-secret-set-SECRET_KEY" if not IS_VERCEL else ""
+
+
+def secrets_ready() -> bool:
+    """Allow local dev without SECRET_KEY; refuse to sign tokens on Vercel without one."""
+    return bool(env("SECRET_KEY")) or not IS_VERCEL
+
+
+# ---------------------------------------------------------------------------
+# In-memory sliding-window counter (best effort on serverless: per instance)
+# ---------------------------------------------------------------------------
+
+class WindowCounter:
+    def __init__(self) -> None:
+        self._events: dict[str, list[float]] = {}
+        self._lock = threading.Lock()
+
+    def count(self, key: str, window: float) -> int:
+        now = time.time()
+        with self._lock:
+            fresh = [t for t in self._events.get(key, []) if now - t < window]
+            if fresh:
+                self._events[key] = fresh
+            else:
+                self._events.pop(key, None)
+            return len(fresh)
+
+    def record(self, key: str) -> None:
+        now = time.time()
+        with self._lock:
+            self._events.setdefault(key, []).append(now)
+            if len(self._events) > 4000:  # prune stale keys so memory cannot grow unbounded
+                cutoff = now - 3600
+                self._events = {k: v for k, v in self._events.items() if v and v[-1] > cutoff}
+
+
+COUNTER = WindowCounter()
+
+
+def client_ip() -> str:
+    forwarded = request.headers.get("X-Forwarded-For", "")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.headers.get("X-Real-IP") or request.remote_addr or "unknown"
+
+
+# ---------------------------------------------------------------------------
+# Signed tokens (visitor unlock cookie)
+# ---------------------------------------------------------------------------
+
+def _b64e(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _b64d(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def make_token(scope: str, ttl_seconds: int) -> str:
+    secret = signing_secret()
+    payload = {"s": scope, "exp": int(time.time()) + int(ttl_seconds), "n": uuid.uuid4().hex[:8]}
+    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    sig = hmac.new(secret.encode("utf-8"), raw, hashlib.sha256).digest()
+    return f"{_b64e(raw)}.{_b64e(sig)}"
+
+
+def read_token(token: str, scope: str) -> dict | None:
+    secret = signing_secret()
+    if not token or not secret or "." not in token:
+        return None
+    body_part, sig_part = token.rsplit(".", 1)
+    try:
+        raw = _b64d(body_part)
+        sig = _b64d(sig_part)
+    except Exception:
+        return None
+    expected = hmac.new(secret.encode("utf-8"), raw, hashlib.sha256).digest()
+    if not hmac.compare_digest(sig, expected):
+        return None
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(payload, dict) or payload.get("s") != scope:
+        return None
+    try:
+        if int(payload.get("exp", 0)) < time.time():
+            return None
+    except (TypeError, ValueError):
+        return None
+    return payload
+
+
+def _cookie_secure() -> bool:
+    proto = request.headers.get("X-Forwarded-Proto", "")
+    return bool(IS_VERCEL) or env("COOKIE_SECURE", "").strip() == "1" or request.is_secure or proto == "https"
+
+
+# ---------------------------------------------------------------------------
+# Link storage: Upstash Redis REST (persistent on Vercel) or a local JSON file
+# ---------------------------------------------------------------------------
+
+class StorageError(RuntimeError):
+    """Storage backend could not be reached or answered with an error."""
+
+
+def upstash_creds() -> tuple[str, str]:
+    url = env("UPSTASH_REDIS_REST_URL") or env("KV_REST_API_URL")
+    token = env("UPSTASH_REDIS_REST_TOKEN") or env("KV_REST_API_TOKEN")
+    if url and token:
+        return url.rstrip("/"), token
+    return "", ""
+
+
+def _clean_link(raw: dict) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    title = str(raw.get("title") or "").strip()[:140]
+    url = str(raw.get("url") or "").strip()[:2000]
+    if not title or not url:
+        return None
+    return {
+        "id": str(raw.get("id") or uuid.uuid4().hex[:10]),
+        "title": title,
+        "url": url,
+        "description": str(raw.get("description") or "").strip()[:600],
+        "tag": str(raw.get("tag") or "").strip()[:30],
+        "added_at": str(raw.get("added_at") or ""),
+    }
+
+
+def _clean_links(raw_list: list) -> list[dict]:
+    out = []
+    for item in raw_list:
+        cleaned = _clean_link(item)
+        if cleaned:
+            out.append(cleaned)
+    return out
+
+
+class LinkStore:
+    KEY = "linkvault:links:v1"
+
+    def __init__(self) -> None:
+        self.url, self.token = upstash_creds()
+
+    @property
+    def backend(self) -> str:
+        return "upstash" if self.url else "file"
+
+    def persistent(self) -> bool:
+        return bool(self.url) or not IS_VERCEL
+
+    # -- low level ---------------------------------------------------------
+    def _upstash(self, *command: str):
+        """Run one Redis command via Upstash REST: POST <base> with a JSON array body."""
+        body = json.dumps(list(command)).encode("utf-8")
+        req = urllib.request.Request(
+            self.url,
+            data=body,
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Content-Type": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as res:
+                payload = json.loads(res.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace")[:300]
+            raise StorageError(f"upstash http {exc.code}: {detail}") from exc
+        except Exception as exc:  # network failures, timeouts, bad JSON
+            raise StorageError(f"upstash unreachable: {exc}") from exc
+        if isinstance(payload, dict) and payload.get("error"):
+            raise StorageError(f"upstash error: {payload['error']}")
+        return payload.get("result") if isinstance(payload, dict) else None
+
+    def _file_path(self) -> Path:
+        override = env("LINKS_FILE")
+        if override:
+            return Path(override)
+        if IS_VERCEL:
+            return Path("/tmp/linkvault-links.json")
+        return ROOT / "data" / "links.json"
+
+    def _seed(self) -> list[dict]:
+        raw = env("DEFAULT_LINKS_JSON")
+        if not raw:
+            return []
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            return []
+        return _clean_links(data) if isinstance(data, list) else []
+
+    def _load(self) -> list[dict]:
+        if self.url:
+            raw = self._upstash("GET", self.KEY)
+        else:
+            path = self._file_path()
+            raw = path.read_text(encoding="utf-8") if path.exists() else None
+        if not raw:
+            return self._seed()
+        try:
+            data = json.loads(raw)
+        except (TypeError, json.JSONDecodeError):
+            return self._seed()
+        return _clean_links(data) if isinstance(data, list) else self._seed()
+
+    def _save(self, links: list[dict]) -> None:
+        raw = json.dumps(links, ensure_ascii=False)
+        if self.url:
+            self._upstash("SET", self.KEY, raw)
+            return
+        path = self._file_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(path.suffix + ".tmp")
+            tmp.write_text(raw, encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError as exc:
+            raise StorageError(f"cannot write {path}: {exc}") from exc
+
+    # -- public API --------------------------------------------------------
+    def list_links(self) -> list[dict]:
+        return self._load()
+
+    def add_link(self, fields: dict) -> dict:
+        links = self._load()
+        item = {
+            "id": uuid.uuid4().hex[:10],
+            "title": fields["title"],
+            "url": fields["url"],
+            "description": fields.get("description", ""),
+            "tag": fields.get("tag", ""),
+            "added_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        }
+        links.insert(0, item)
+        self._save(links)
+        return item
+
+    def update_link(self, link_id: str, fields: dict) -> dict | None:
+        links = self._load()
+        for i, item in enumerate(links):
+            if item.get("id") == link_id:
+                for key in ("title", "url", "description", "tag"):
+                    if key in fields and fields[key] is not None:
+                        item[key] = fields[key]
+                links[i] = item
+                self._save(links)
+                return item
+        return None
+
+    def delete_link(self, link_id: str) -> bool:
+        links = self._load()
+        kept = [item for item in links if item.get("id") != link_id]
+        if len(kept) == len(links):
+            return False
+        self._save(kept)
+        return True
+
+
+def store() -> LinkStore:
+    return LinkStore()
+
+
+# ---------------------------------------------------------------------------
+# Link payload validation
+# ---------------------------------------------------------------------------
+
+URL_RE = re.compile(r"^https?://[^\s<>\"']{3,2000}$", re.IGNORECASE)
+
+
+def clean_link_payload(data, partial: bool = False) -> tuple[dict | None, str | None]:
+    if not isinstance(data, dict):
+        return None, "Request body must be a JSON object."
+    out: dict[str, str] = {}
+    errors: list[str] = []
+
+    if not partial or "title" in data:
+        title = str(data.get("title") or "").strip()
+        if not (1 <= len(title) <= 140):
+            errors.append("title must be 1–140 characters")
+        out["title"] = title
+
+    if not partial or "url" in data:
+        url = str(data.get("url") or "").strip()
+        if len(url) > 2000 or not URL_RE.match(url):
+            errors.append("url must start with http:// or https:// and be under 2000 characters")
+        out["url"] = url
+
+    if not partial or "description" in data:
+        description = str(data.get("description") or "").strip()
+        if len(description) > 600:
+            errors.append("description must be 600 characters or fewer")
+        out["description"] = description
+
+    if not partial or "tag" in data:
+        tag = str(data.get("tag") or "").strip()
+        if len(tag) > 30:
+            errors.append("tag must be 30 characters or fewer")
+        out["tag"] = tag
+
+    if errors:
+        return None, "; ".join(errors)
+    return out, None
+
+
+# ---------------------------------------------------------------------------
+# Gemini (Google AI Studio) screenshot verification
+# ---------------------------------------------------------------------------
+
+class AiUnavailable(RuntimeError):
+    """The verification model could not produce a usable verdict."""
+
+
+VERIFY_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "is_youtube_screenshot": {
+            "type": "boolean",
+            "description": "True only if the image is a screenshot of the YouTube app or youtube.com.",
+        },
+        "subscribed": {
+            "type": "boolean",
+            "description": "True only if the screenshot clearly shows the TARGET channel in a subscribed state.",
+        },
+        "channel_matched": {
+            "type": "boolean",
+            "description": "True only if the channel shown in the screenshot is the TARGET channel.",
+        },
+        "confidence": {
+            "type": "integer",
+            "description": "Integer 0-100: how certain the verdict is, from visible evidence only.",
+        },
+        "visible_channel": {
+            "type": "string",
+            "description": "Channel name or @handle legible in the screenshot, or an empty string.",
+        },
+        "evidence": {
+            "type": "string",
+            "description": "One short sentence quoting the on-screen text or UI element that decided the verdict.",
+        },
+        "reason": {
+            "type": "string",
+            "description": "One short, friendly English sentence explaining the outcome to the visitor.",
+        },
+    },
+    "required": [
+        "is_youtube_screenshot",
+        "subscribed",
+        "channel_matched",
+        "confidence",
+        "visible_channel",
+        "evidence",
+        "reason",
+    ],
+}
+
+SYSTEM_INSTRUCTION = """You are a strict screenshot inspector for a YouTube subscription gate.
+A visitor uploaded ONE screenshot as proof that they subscribed to the target YouTube channel.
+Decide using only what is visible in the image. Never assume, never guess.
+
+SUBSCRIPTION EVIDENCE (subscribed = true) — at least one must be clearly visible:
+- The YouTube app or youtube.com page of the TARGET channel with the button in the "Subscribed" state:
+  the text "Subscribed" or its localized equivalent (e.g. Bangla "সাবস্ক্রাইব করা হয়েছে", Hindi "सदस्यता ली गई",
+  Arabic "تم الاشتراك", Spanish "Suscrito", Indonesian "Berlangganan"), a checkmark button, or a bell icon
+  sitting where the red "Subscribe" button normally sits.
+- A subscriptions list, channel list, feed or "Subscriptions" settings page where the TARGET channel appears
+  with a subscribed / bell indicator.
+- YouTube's "Subscribed" confirmation toast for the TARGET channel.
+
+NOT EVIDENCE (subscribed = false):
+- The channel page still shows the red "Subscribe" button — that means NOT subscribed.
+- The screenshot is not from YouTube at all.
+- The screenshot shows a different channel than the target.
+- Blurry, cropped, obviously edited or ambiguous screenshots where the subscribed state cannot be confirmed.
+  If you are unsure, return subscribed=false with a low confidence.
+
+CHANNEL MATCH (channel_matched):
+- true only when the TARGET channel's name or @handle is legible in the screenshot and matches the target
+  (ignore case, spacing and small spelling differences; read any language or script).
+- false when the channel identity is not legible or belongs to a different channel.
+
+CONFIDENCE: integer 0-100 measuring how certain you are of the overall verdict from visible evidence only.
+EVIDENCE: one short sentence quoting the exact on-screen text or element you relied on, or what was missing.
+REASON: one short, friendly English sentence the visitor will read to understand the outcome.
+Return ONLY the JSON object described by the response schema."""
+
+
+def build_verify_prompts(s: dict) -> tuple[str, str]:
+    if s["channel_configured"]:
+        handle = s["channel_handle"] or "(not specified)"
+        user_text = (
+            "TARGET CHANNEL\n"
+            f'- name: "{s["channel_name"]}"\n'
+            f'- handle: "{handle}"\n'
+            f'- url: "{s["channel_url"]}"\n\n'
+            "The visitor's screenshot is attached. Inspect it and return the JSON verdict."
+        )
+    else:
+        user_text = (
+            "TARGET CHANNEL: not configured by the site owner — treat channel_matched=true whenever a "
+            "subscribed state on any YouTube channel is clearly visible.\n\n"
+            "The visitor's screenshot is attached. Inspect it and return the JSON verdict."
+        )
+    return SYSTEM_INSTRUCTION, user_text
+
+
+def sniff_image_mime(data: bytes) -> str | None:
+    if data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _extract_text(payload: dict) -> str:
+    candidates = payload.get("candidates") or []
+    if not candidates:
+        feedback = payload.get("promptFeedback") or {}
+        block = feedback.get("blockReason")
+        raise AiUnavailable(f"no candidates returned (blockReason={block})")
+    content = (candidates[0] or {}).get("content") or {}
+    parts = content.get("parts") or []
+    chunks = []
+    for part in parts:
+        if isinstance(part, dict) and isinstance(part.get("text"), str) and not part.get("thought"):
+            chunks.append(part["text"])
+    text = "".join(chunks).strip()
+    if not text:
+        finish = (candidates[0] or {}).get("finishReason")
+        raise AiUnavailable(f"empty model text (finishReason={finish})")
+    return text
+
+
+def call_gemini_verify(image_bytes: bytes, mime: str) -> dict:
+    api_key = env("GEMINI_API_KEY")
+    if not api_key:
+        raise AiUnavailable("GEMINI_API_KEY is not set on the server")
+    s = get_settings()
+    system_text, user_text = build_verify_prompts(s)
+    encoded = base64.b64encode(image_bytes).decode("ascii")
+    body = {
+        "systemInstruction": {"parts": [{"text": system_text}]},
+        "contents": [
+            {
+                "role": "user",
+                "parts": [
+                    {"inlineData": {"mimeType": mime, "data": encoded}},
+                    {"text": user_text},
+                ],
+            }
+        ],
+        "generationConfig": {
+            "temperature": 0,
+            "maxOutputTokens": 4096,
+            "responseMimeType": "application/json",
+            "responseSchema": VERIFY_SCHEMA,
+        },
+    }
+    url = GEMINI_ENDPOINT.format(model=urllib.parse.quote(s["model"], safe=""))
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=45) as res:
+            payload = json.loads(res.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:400]
+        raise AiUnavailable(f"gemini http {exc.code}: {detail}") from exc
+    except Exception as exc:  # timeout, DNS, bad JSON
+        raise AiUnavailable(f"gemini request failed: {exc}") from exc
+
+    text = _extract_text(payload)
+    try:
+        verdict = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise AiUnavailable(f"gemini returned non-JSON: {text[:160]!r}") from exc
+    if not isinstance(verdict, dict):
+        raise AiUnavailable("gemini returned a non-object JSON value")
+    return verdict
+
+
+def coerce_verdict(raw: dict) -> dict:
+    def as_bool(value) -> bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            return value.strip().lower() in ("true", "yes", "1")
+        return bool(value)
+
+    try:
+        confidence = int(round(float(raw.get("confidence", 0))))
+    except (TypeError, ValueError):
+        confidence = 0
+    confidence = max(0, min(100, confidence))
+    return {
+        "is_youtube_screenshot": as_bool(raw.get("is_youtube_screenshot")),
+        "subscribed": as_bool(raw.get("subscribed")),
+        "channel_matched": as_bool(raw.get("channel_matched")),
+        "confidence": confidence,
+        "visible_channel": str(raw.get("visible_channel") or "")[:120],
+        "evidence": str(raw.get("evidence") or "")[:400],
+        "reason": str(raw.get("reason") or "")[:400],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Routes: public config + verification + links
+# ---------------------------------------------------------------------------
+
+@app.route("/", methods=["GET"])
+def index():
+    page = PUBLIC_DIR / "index.html"
+    if page.exists():
+        return send_from_directory(str(PUBLIC_DIR), "index.html")
+    return jsonify(error="frontend_missing", message="public/index.html not found"), 404
+
+
+@app.route("/admin", methods=["GET"])
+def admin_redirect():
+    return redirect("/admin.html", code=302)
+
+
+@app.route("/favicon.ico", methods=["GET"])
+def favicon():
+    if (PUBLIC_DIR / "favicon.svg").exists():
+        return redirect("/favicon.svg", code=307)
+    return ("", 204)
+
+
+@app.route("/api/health", methods=["GET"])
+def api_health():
+    return jsonify(ok=True, time=int(time.time()))
+
+
+@app.route("/api/config", methods=["GET"])
+def api_config():
+    s = get_settings()
+    st = store()
+    return jsonify(
+        site_name=s["site_name"],
+        channel={
+            "name": s["channel_name"],
+            "handle": s["channel_handle"],
+            "url": s["channel_url"],
+            "configured": s["channel_configured"],
+        },
+        min_confidence=s["min_confidence"],
+        session_hours=s["session_hours"],
+        require_channel_match=s["require_channel_match"],
+        ai_configured=bool(env("GEMINI_API_KEY")),
+        model=s["model"],
+        admin_configured=bool(env("ADMIN_TOKEN")),
+        secret_configured=secrets_ready(),
+        storage=st.backend,
+        storage_persistent=st.persistent(),
+    )
+
+
+@app.route("/api/session", methods=["GET"])
+def api_session():
+    payload = read_token(request.cookies.get(COOKIE_NAME, ""), "unlock")
+    return jsonify(verified=bool(payload), expires_at=int(payload["exp"]) if payload else None)
+
+
+@app.route("/api/session/clear", methods=["POST"])
+def api_session_clear():
+    resp = make_response(jsonify(ok=True))
+    resp.delete_cookie(COOKIE_NAME, path="/", secure=_cookie_secure(), httponly=True, samesite="Lax")
+    return resp
+
+
+@app.route("/api/verify", methods=["POST"])
+def api_verify():
+    ip = client_ip()
+    if COUNTER.count(f"verify:{ip}", 600) >= 8:
+        return (
+            jsonify(
+                error="rate_limited",
+                message="Too many verification attempts from this connection. Wait about 10 minutes and try again.",
+            ),
+            429,
+        )
+
+    if not env("GEMINI_API_KEY"):
+        return (
+            jsonify(
+                error="ai_not_configured",
+                message="The site owner has not configured GEMINI_API_KEY on the server yet.",
+            ),
+            503,
+        )
+    if not secrets_ready():
+        return (
+            jsonify(error="server_not_configured", message="SECRET_KEY is not set on the server."),
+            503,
+        )
+
+    upload = request.files.get("screenshot") or request.files.get("image")
+    if upload is None:
+        return (
+            jsonify(error="no_file", message="Attach a screenshot using the 'screenshot' multipart field."),
+            400,
+        )
+
+    data = upload.read(MAX_IMAGE_BYTES + 1)
+    if not data:
+        return jsonify(error="empty_file", message="The uploaded file is empty."), 400
+    if len(data) > MAX_IMAGE_BYTES:
+        return (
+            jsonify(error="too_large", message="Image is larger than 4 MB. Pick a smaller or lighter screenshot."),
+            413,
+        )
+    mime = sniff_image_mime(data)
+    if mime not in ALLOWED_MIME:
+        return (
+            jsonify(error="bad_type", message="Only JPEG, PNG or WebP screenshots are accepted."),
+            415,
+        )
+
+    COUNTER.record(f"verify:{ip}")
+
+    try:
+        raw = call_gemini_verify(data, mime)
+    except AiUnavailable as exc:
+        app.logger.error("verify failed at AI layer: %s", exc)
+        return (
+            jsonify(
+                error="ai_unavailable",
+                message="The AI inspector could not read this screenshot right now. Try again in a moment.",
+            ),
+            502,
+        )
+
+    s = get_settings()
+    verdict = coerce_verdict(raw)
+    passes_channel = verdict["channel_matched"] or not s["require_channel_match"]
+    passed = (
+        verdict["is_youtube_screenshot"]
+        and verdict["subscribed"]
+        and passes_channel
+        and verdict["confidence"] >= s["min_confidence"]
+    )
+
+    payload = {
+        "verified": passed,
+        "confidence": verdict["confidence"],
+        "min_confidence": s["min_confidence"],
+        "visible_channel": verdict["visible_channel"],
+        "evidence": verdict["evidence"],
+        "reason": verdict["reason"],
+        "checks": {
+            "youtube_ui": verdict["is_youtube_screenshot"],
+            "subscribed": verdict["subscribed"],
+            "channel_matched": verdict["channel_matched"],
+            "require_channel_match": s["require_channel_match"],
+            "confidence": verdict["confidence"],
+            "min_confidence": s["min_confidence"],
+        },
+    }
+
+    if not passed:
+        payload["message"] = "Verification failed — check the reasons below and try again."
+        return jsonify(payload), 200
+
+    ttl_seconds = int(s["session_hours"] * 3600)
+    token = make_token("unlock", ttl_seconds)
+    payload["message"] = "Verified. Links unlocked."
+    payload["expires_at"] = int(time.time()) + ttl_seconds
+    resp = make_response(jsonify(payload), 200)
+    resp.set_cookie(
+        COOKIE_NAME,
+        token,
+        max_age=ttl_seconds,
+        httponly=True,
+        secure=_cookie_secure(),
+        samesite="Lax",
+        path="/",
+    )
+    return resp
+
+
+@app.route("/api/links", methods=["GET"])
+def api_links():
+    payload = read_token(request.cookies.get(COOKIE_NAME, ""), "unlock")
+    if not payload:
+        return (
+            jsonify(error="verification_required", message="Submit a subscription screenshot to unlock the links."),
+            401,
+        )
+    try:
+        links = store().list_links()
+    except StorageError as exc:
+        app.logger.error("store unavailable: %s", exc)
+        return jsonify(error="storage_unavailable", message="Link storage is unavailable right now."), 503
+    return jsonify(links=links, count=len(links), expires_at=int(payload["exp"]))
+
+
+# ---------------------------------------------------------------------------
+# Routes: admin (X-Admin-Token)
+# ---------------------------------------------------------------------------
+
+def admin_guard():
+    """Return an error response tuple when the caller is not an authenticated admin."""
+    expected = env("ADMIN_TOKEN")
+    if not expected:
+        return jsonify(error="admin_not_configured", message="ADMIN_TOKEN is not set on the server."), 503
+    ip = client_ip()
+    if COUNTER.count(f"admin_fail:{ip}", 600) >= 20:
+        return jsonify(error="rate_limited", message="Too many wrong admin tokens. Wait a few minutes."), 429
+    supplied = request.headers.get("X-Admin-Token", "")
+    if not supplied:
+        auth = request.headers.get("Authorization", "")
+        if auth.lower().startswith("bearer "):
+            supplied = auth[7:].strip()
+    if not supplied or not hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8")):
+        COUNTER.record(f"admin_fail:{ip}")
+        return jsonify(error="unauthorized", message="Wrong admin token."), 401
+    return None
+
+
+@app.route("/api/admin/links", methods=["GET"])
+def admin_list_links():
+    blocked = admin_guard()
+    if blocked:
+        return blocked
+    try:
+        links = store().list_links()
+    except StorageError as exc:
+        app.logger.error("store unavailable: %s", exc)
+        return jsonify(error="storage_unavailable", message="Link storage is unavailable right now."), 503
+    return jsonify(links=links, count=len(links), backend=store().backend)
+
+
+@app.route("/api/admin/links", methods=["POST"])
+def admin_add_link():
+    blocked = admin_guard()
+    if blocked:
+        return blocked
+    fields, error = clean_link_payload(request.get_json(silent=True))
+    if error:
+        return jsonify(error="invalid_link", message=error), 400
+    try:
+        item = store().add_link(fields)
+    except StorageError as exc:
+        app.logger.error("store write failed: %s", exc)
+        return jsonify(error="storage_unavailable", message="Could not save the link right now."), 503
+    return jsonify(link=item), 201
+
+
+@app.route("/api/admin/links/<link_id>", methods=["PUT", "PATCH"])
+def admin_update_link(link_id: str):
+    blocked = admin_guard()
+    if blocked:
+        return blocked
+    fields, error = clean_link_payload(request.get_json(silent=True), partial=True)
+    if error:
+        return jsonify(error="invalid_link", message=error), 400
+    if not fields:
+        return jsonify(error="invalid_link", message="No editable fields were supplied."), 400
+    try:
+        item = store().update_link(link_id, fields)
+    except StorageError as exc:
+        app.logger.error("store write failed: %s", exc)
+        return jsonify(error="storage_unavailable", message="Could not update the link right now."), 503
+    if item is None:
+        return jsonify(error="not_found", message="No link with that id."), 404
+    return jsonify(link=item)
+
+
+@app.route("/api/admin/links/<link_id>", methods=["DELETE"])
+def admin_delete_link(link_id: str):
+    blocked = admin_guard()
+    if blocked:
+        return blocked
+    try:
+        removed = store().delete_link(link_id)
+    except StorageError as exc:
+        app.logger.error("store write failed: %s", exc)
+        return jsonify(error="storage_unavailable", message="Could not delete the link right now."), 503
+    if not removed:
+        return jsonify(error="not_found", message="No link with that id."), 404
+    return jsonify(ok=True, id=link_id)
+
+
+# ---------------------------------------------------------------------------
+# Response headers & error handlers
+# ---------------------------------------------------------------------------
+
+@app.after_request
+def security_headers(resp):
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("X-Frame-Options", "DENY")
+    resp.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    resp.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    if request.path.startswith("/api/"):
+        resp.headers["Cache-Control"] = "no-store"
+    if request.path in ("/", "/index.html", "/admin.html"):
+        resp.headers.setdefault("Content-Security-Policy", CSP)
+    return resp
+
+
+@app.errorhandler(413)
+def handle_too_large(_err):
+    return jsonify(error="too_large", message="Request body is too large (max 5 MB)."), 413
+
+
+@app.errorhandler(404)
+def handle_not_found(_err):
+    if request.path.startswith("/api/"):
+        return jsonify(error="not_found", message="No such API route."), 404
+    return jsonify(error="not_found", message="Not found."), 404
+
+
+@app.errorhandler(405)
+def handle_method(_err):
+    return jsonify(error="method_not_allowed", message="Method not allowed on this route."), 405
+
+
+@app.errorhandler(500)
+def handle_server_error(_err):
+    return jsonify(error="server_error", message="Unexpected server error."), 500
+
+
+if __name__ == "__main__":
+    # Local dev entrypoint only — on Vercel the WSGI app object is served directly.
+    port = int(os.getenv("PORT", "5000"))
+    app.run(host="127.0.0.1", port=port, debug=os.getenv("FLASK_DEBUG", "0") == "1")

@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Link Vault — unlock links with your subscription</title>
+  <meta name="description" content="A private link vault. Subscribe to the YouTube channel, drop the screenshot, the AI checks it, the links open.">
+  <meta name="theme-color" content="#05060f">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Sora:wght@500;600;700;800&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/css/style.css">
+</head>
+<body>
+  <div class="bg-base" aria-hidden="true"></div>
+  <canvas id="scene" aria-hidden="true"></canvas>
+
+  <div class="scroll-progress" aria-hidden="true"><span id="scrollBar"></span></div>
+
+  <header class="topbar">
+    <a class="brand" href="#top" aria-label="Back to top">
+      <span class="brand-mark" aria-hidden="true">◈</span>
+      <span id="brandName">Link Vault</span>
+    </a>
+    <nav class="nav" aria-label="Primary">
+      <a href="#how">How it works</a>
+      <a href="#verify">Unlock</a>
+      <a href="/admin.html">Admin</a>
+    </nav>
+  </header>
+
+  <main id="top">
+    <!-- ============================== HERO ============================== -->
+    <section class="hero">
+      <div class="hero-inner">
+        <div class="hero-copy">
+          <p class="hero-badge"><span class="pulse-dot" aria-hidden="true"></span> Subscription-gated link vault</p>
+          <h1>One screenshot.<br><span class="grad-text">Every link unlocked.</span></h1>
+          <p class="lede">
+            The links live behind a simple door: subscribe to the YouTube channel,
+            upload a screenshot of the subscription, and the AI inspector confirms it
+            in seconds. No account, no password, no waiting.
+          </p>
+          <div class="hero-cta">
+            <a class="btn btn-primary" href="#verify">Unlock links <span aria-hidden="true">→</span></a>
+            <a class="btn btn-ghost" id="subscribeBtn" href="https://www.youtube.com" target="_blank" rel="noopener noreferrer">
+              <span class="yt-glyph" aria-hidden="true">▶</span> Subscribe on YouTube
+            </a>
+          </div>
+          <ul class="hero-points" aria-label="Highlights">
+            <li><b>AI-checked</b> every screenshot</li>
+            <li><b>Instant</b> unlock on success</li>
+            <li><b>Private</b> links, never indexed</li>
+          </ul>
+        </div>
+      </div>
+      <a class="scroll-hint" href="#how" aria-label="Scroll to how it works"><span></span></a>
+    </section>
+
+    <!-- ============================== HOW =============================== -->
+    <section id="how" class="section">
+      <div class="section-inner">
+        <p class="eyebrow reveal">How it works</p>
+        <h2 class="section-title reveal">Three steps. Zero friction.</h2>
+
+        <div class="steps">
+          <article class="step-card glass tilt reveal">
+            <div class="step-top">
+              <span class="step-num">01</span>
+              <span class="step-icon" aria-hidden="true">▶</span>
+            </div>
+            <h3>Subscribe</h3>
+            <p>Open the channel on YouTube and hit <b>Subscribe</b> — the bell is optional. Any language of the UI works.</p>
+          </article>
+
+          <article class="step-card glass tilt reveal">
+            <div class="step-top">
+              <span class="step-num">02</span>
+              <span class="step-icon" aria-hidden="true">▣</span>
+            </div>
+            <h3>Take a screenshot</h3>
+            <p>Grab the channel page showing the <b>Subscribed</b> button (or your subscriptions list containing the channel).</p>
+          </article>
+
+          <article class="step-card glass tilt reveal">
+            <div class="step-top">
+              <span class="step-num">03</span>
+              <span class="step-icon" aria-hidden="true">✦</span>
+            </div>
+            <h3>Drop it here</h3>
+            <p>The Gemini-powered inspector reads the screenshot, checks the channel and the subscribed state, and opens the vault.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================= VERIFY ============================= -->
+    <section id="verify" class="section">
+      <div class="section-inner">
+        <p class="eyebrow reveal">Proof of subscription</p>
+        <h2 class="section-title reveal">Drop your screenshot. The AI does the rest.</h2>
+
+        <div class="verify-grid">
+          <aside class="channel-card glass reveal">
+            <p class="label">Required channel</p>
+            <div class="channel-avatar" aria-hidden="true"><span id="chInitial">L</span></div>
+            <h3 id="chName">Loading…</h3>
+            <p class="handle" id="chHandle"></p>
+            <a class="btn btn-primary btn-block" id="chLink" href="https://www.youtube.com" target="_blank" rel="noopener noreferrer">
+              <span class="yt-glyph" aria-hidden="true">▶</span> Subscribe on YouTube
+            </a>
+            <ul class="channel-tips">
+              <li>Screenshot must show the channel <b>already subscribed</b> — not the red Subscribe button.</li>
+              <li>The channel name or <b>@handle</b> should be readable in the shot.</li>
+              <li>Full-screen or cropped channel page both work — just keep it sharp.</li>
+            </ul>
+          </aside>
+
+          <div class="verify-card glass reveal">
+            <div id="serverWarn" class="server-warn" hidden></div>
+
+            <form id="verifyForm" novalidate>
+              <label id="dropzone" class="dropzone" for="fileInput" tabindex="0">
+                <input type="file" id="fileInput" accept="image/png,image/jpeg,image/webp" hidden>
+                <div id="dzEmpty" class="dz-empty">
+                  <div class="dz-icon" aria-hidden="true">⬆</div>
+                  <p class="dz-title"><b>Drop your screenshot here</b> or click to browse</p>
+                  <p class="muted">JPEG · PNG · WebP — compressed automatically before upload</p>
+                </div>
+                <div id="dzPreview" class="dz-preview" hidden>
+                  <img id="previewImg" alt="Selected screenshot preview">
+                  <span id="fileMeta" class="file-meta"></span>
+                  <button type="button" id="clearFile" class="chip-btn">✕ Remove</button>
+                </div>
+              </label>
+
+              <button type="submit" id="verifyBtn" class="btn btn-primary btn-block btn-lg">
+                Verify &amp; unlock <span aria-hidden="true">→</span>
+              </button>
+            </form>
+
+            <p class="tiny">Your screenshot goes straight to Google's Gemini API for checking. This site does not store it.</p>
+
+            <div id="verifyStatus" class="status" role="status" aria-live="polite" hidden></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================== VAULT ============================= -->
+    <section id="vault" class="section">
+      <div class="section-inner">
+        <div class="vault-head">
+          <div>
+            <p class="eyebrow reveal">The vault</p>
+            <h2 class="section-title" id="vaultTitle">Locked until verified.</h2>
+          </div>
+          <button id="lockBtn" class="btn btn-ghost btn-sm" type="button" hidden>Lock again</button>
+        </div>
+
+        <div id="vaultLocked" class="locked-panel glass">
+          <div class="lock-orb" aria-hidden="true">🔒</div>
+          <h3>The links are hidden behind the gate.</h3>
+          <p>Finish the subscription check above and the saved links appear here instantly.</p>
+          <a class="btn btn-ghost btn-sm" href="#verify">Back to verification</a>
+        </div>
+
+        <div id="vaultGrid" class="link-grid" hidden></div>
+
+        <div id="vaultEmpty" class="locked-panel glass" hidden>
+          <div class="lock-orb" aria-hidden="true">✦</div>
+          <h3>Unlocked — but the vault is empty.</h3>
+          <p>No links have been saved yet. The owner can add them from the admin panel.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="footer-inner">
+      <p>© <span id="year">2026</span> <span class="footer-brand">Link Vault</span> · links are private and require verification.</p>
+      <a href="/admin.html">Owner login</a>
+    </div>
+  </footer>
+
+  <script type="module" src="/js/scene.js"></script>
+  <script defer src="/js/app.js"></script>
+</body>
+</html>

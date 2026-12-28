@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Admin — Link Vault</title>
+  <meta name="description" content="Owner panel for Link Vault — add, edit and delete gated links.">
+  <meta name="theme-color" content="#05060f">
+  <meta name="robots" content="noindex, nofollow">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Sora:wght@500;600;700;800&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/css/style.css">
+</head>
+<body>
+  <div class="bg-base" aria-hidden="true"></div>
+  <canvas id="scene" aria-hidden="true"></canvas>
+
+  <header class="topbar">
+    <a class="brand" href="/">
+      <span class="brand-mark" aria-hidden="true">◈</span>
+      <span>Link Vault</span>
+    </a>
+    <nav class="nav" aria-label="Primary">
+      <a href="/">← Back to site</a>
+    </nav>
+  </header>
+
+  <main class="admin-wrap">
+    <div class="admin-head">
+      <h1>Owner panel</h1>
+      <p>Add the links that visitors unlock after their subscription screenshot passes the AI check.</p>
+    </div>
+
+    <!-- login -->
+    <section id="loginCard" class="glass admin-card login-card">
+      <form id="loginForm" novalidate>
+        <div class="field">
+          <label for="tokenInput">Admin token</label>
+          <input id="tokenInput" class="input" type="password" name="token" autocomplete="current-password" placeholder="ADMIN_TOKEN from your server env" required>
+        </div>
+        <button id="loginBtn" class="btn btn-primary btn-block" type="submit">Connect</button>
+        <p id="loginNote" class="note" role="status" aria-live="polite"></p>
+      </form>
+    </section>
+
+    <!-- panel -->
+    <section id="panel" hidden>
+      <div class="admin-bar">
+        <div class="who">
+          <span id="backendPill" class="pill">storage: —</span>
+          <span id="persistPill" class="pill" hidden>persistent storage</span>
+          <span id="countLabel"></span>
+        </div>
+        <button id="logoutBtn" class="icon-btn" type="button">Disconnect</button>
+      </div>
+
+      <div class="glass admin-card">
+        <h2 id="formTitle" class="section-title" style="font-size:1.25rem;margin-bottom:18px;">Add a link</h2>
+        <form id="linkForm" novalidate>
+          <div class="form-row">
+            <div class="field">
+              <label for="titleInput">Title</label>
+              <input id="titleInput" class="input" type="text" maxlength="140" placeholder="e.g. Premium resource pack" required>
+            </div>
+            <div class="field">
+              <label for="tagInput">Tag <span style="text-transform:none;letter-spacing:0;">(optional)</span></label>
+              <input id="tagInput" class="input" type="text" maxlength="30" placeholder="tools, pdf, video…">
+            </div>
+          </div>
+          <div class="field">
+            <label for="urlInput">URL</label>
+            <input id="urlInput" class="input" type="text" inputmode="url" maxlength="2000" placeholder="https://example.com/resource" required>
+          </div>
+          <div class="field">
+            <label for="descInput">Description <span style="text-transform:none;letter-spacing:0;">(optional)</span></label>
+            <textarea id="descInput" class="textarea" maxlength="600" placeholder="One line visitors will read before clicking."></textarea>
+          </div>
+          <div class="admin-form-actions">
+            <button id="saveBtn" class="btn btn-primary" type="submit">Save link</button>
+            <button id="cancelEditBtn" class="btn btn-ghost" type="button" hidden>Cancel edit</button>
+          </div>
+          <p id="formNote" class="note" role="status" aria-live="polite"></p>
+        </form>
+      </div>
+
+      <div class="glass admin-card" style="margin-top:18px;">
+        <h2 class="section-title" style="font-size:1.25rem;margin-bottom:18px;">Saved links</h2>
+        <ul id="linkList" class="admin-list"></ul>
+        <p id="emptyNote" class="empty-note" hidden>No links saved yet. Add the first one above.</p>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="/js/scene.js"></script>
+  <script defer src="/js/admin.js"></script>
+</body>
+</html>
