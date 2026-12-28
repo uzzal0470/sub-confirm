@@ -1348,6 +1348,63 @@ textarea {
   overflow-wrap: anywhere;
 }
 
+.short-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 8px 0 0;
+}
+
+.short-label {
+  font-size: 0.66rem;
+  text-transform: uppercase;
+  letter-spacing: 0.09em;
+  color: #6f7aa6;
+}
+
+.short-link {
+  padding: 2px 8px;
+  border-radius: 8px;
+  border: 1px solid rgba(78, 225, 255, 0.24);
+  background: rgba(78, 225, 255, 0.07);
+  color: #9fe9ff;
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.copy-btn {
+  padding: 3px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: rgba(18, 22, 48, 0.6);
+  color: var(--ink);
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    background 0.2s,
+    border-color 0.2s;
+}
+
+.copy-btn:hover {
+  border-color: rgba(140, 160, 255, 0.45);
+  background: rgba(26, 32, 70, 0.8);
+}
+
+.short-notice {
+  margin: 0 0 14px;
+  padding: 0.7rem 0.95rem;
+  border-radius: 12px;
+  border: 1px solid rgba(78, 225, 255, 0.3);
+  background: rgba(78, 225, 255, 0.08);
+  color: #bff1ff;
+  font-size: 0.88rem;
+  line-height: 1.45;
+}
+
 .admin-item-actions {
   display: flex;
   flex: 0 0 auto;

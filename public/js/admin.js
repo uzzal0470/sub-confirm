@@ -88,6 +88,31 @@
     return node;
   }
 
+  async function copyText(text) {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {
+      /* permission denied — try the legacy path */
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.append(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+
   // ------------------------------------------------------------------ login / session
 
   async function connect(showErrors) {
@@ -176,6 +201,18 @@
       anchor.target = '_blank';
       anchor.rel = 'noopener noreferrer';
       main.append(anchor);
+
+      // shareable short link — opens the subscription gate, then redirects to the URL
+      const shortUrl = link.short_url || `${window.location.origin}${link.short_path || `/s/${link.slug || link.id}`}`;
+      const shortRow = el('p', 'short-row');
+      shortRow.append(el('span', 'short-label', 'short link'));
+      shortRow.append(el('code', 'short-link', shortUrl));
+      const copyBtn = el('button', 'copy-btn', 'Copy');
+      copyBtn.type = 'button';
+      copyBtn.dataset.action = 'copy';
+      copyBtn.dataset.url = shortUrl;
+      shortRow.append(copyBtn);
+      main.append(shortRow);
 
       const metaBits = [];
       if (link.tag) metaBits.push(`#${link.tag}`);
@@ -279,7 +316,16 @@
         setNote(els.formNote, body?.message || `Request failed (${res.status}).`, 'bad');
         return;
       }
-      setNote(els.formNote, editing ? 'Link updated.' : 'Link added — visitors will see it after verification.', 'ok');
+      const shortUrl = !editing && body?.link?.short_url ? body.link.short_url : '';
+      setNote(
+        els.formNote,
+        editing
+          ? 'Link updated.'
+          : shortUrl
+            ? `Link added — short link: ${shortUrl}`
+            : 'Link added — visitors will see it after verification.',
+        'ok'
+      );
       resetForm();
       await refresh();
     } catch {
@@ -296,6 +342,18 @@
     const button = event.target.closest('button[data-action]');
     if (!button) return;
     const id = button.dataset.id;
+
+    if (button.dataset.action === 'copy') {
+      const url = button.dataset.url || '';
+      const ok = await copyText(url);
+      const old = button.textContent;
+      button.textContent = ok ? 'Copied ✓' : 'Copy failed';
+      if (!ok) setNote(els.formNote, `Copy blocked — select the short link manually: ${url}`, 'bad');
+      window.setTimeout(() => {
+        button.textContent = old;
+      }, 1400);
+      return;
+    }
 
     if (button.dataset.action === 'edit') {
       startEdit(id);

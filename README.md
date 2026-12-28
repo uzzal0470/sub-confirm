@@ -101,6 +101,24 @@ header `x-goog-api-key`, body-তে screenshot (`inlineData`) + strict system i
 `ADMIN_TOKEN` দিয়ে Connect → link add / edit / delete। URL অবশ্যই `http://` বা `https://` দিয়ে শুরু হবে
 (না দিলে panel নিজেই `https://` যোগ করে)। Sample link দুটো Delete করে আপনার আসল link বসান।
 
+### Short link (share করার জন্য)
+
+প্রতিটা link save করলে তার একটা **short link** তৈরি হয়: `https://<your-project>.vercel.app/s/<6-char-code>`
+(যেমন `/s/pneypx` — `0/o/1/l/i` বাদ দিয়ে বানানো, তাই ভুল পড়ার ভুল কম)। Panel-এর Saved links লিস্টে প্রতিটার নিচে
+short link আর **Copy** বাটন থাকে; add করার পর note-এও short link দেখায়।
+
+Flow:
+1. কেউ short link-এ click করে (Telegram/WhatsApp/anywhere থেকে share করা)।
+2. **আগে unlock করা না থাকলে** → gate page খোলে (`/?s=<code>`) — উপরে notice: "A shared link is waiting…" —
+   subscribe screenshot দিয়ে verify করে।
+3. Verify পাস হলে → আবার `/s/<code>`-এ ফেরত → server visitor-কে আসল URL-এ **302 redirect** করে।
+4. যার unlock cookie আছে (ইতিমধ্যে verify করা) → short link click করলেই **সাথে সাথে** আসল URL-এ redirect।
+5. ভুল/ডিলিট হওয়া code → "Link not found" page। কোনো অবস্থাতেই cookie ছাড়া আসল URL leak হয় না
+   (`/s/<code>` কখনো target URL response-এ দেখায় না, শুধু redirect করে)।
+
+URL নিজে থেকে ডোমেইন বোঝে (`request.host_url`) — আলাদা কিছু config লাগে না। চাইলে `PUBLIC_BASE_URL`
+env দিয়ে short URL-এর base ঠিক করা যায় (যেমন custom domain: `https://links.example.com`)।
+
 ---
 
 ## 5) Vercel-এ deploy
@@ -193,6 +211,7 @@ Visitor → screenshot upload (browser-এ auto-compress: max 1400px JPEG q0.9, 
 | `LINKS_FILE` | `data/links.json` | local file store path |
 | `DEFAULT_LINKS_JSON` | — | store খালি থাকলে seed list |
 | `COOKIE_SECURE` | auto | `1` দিলে cookie-তে Secure force |
+| `PUBLIC_BASE_URL` | request host | short link-এর base (যেমন `https://links.example.com`) |
 
 ### API quick reference
 
@@ -202,11 +221,12 @@ Visitor → screenshot upload (browser-এ auto-compress: max 1400px JPEG q0.9, 
 | GET | `/api/session` | cookie | `{verified, expires_at}` |
 | POST | `/api/session/clear` | — | clears unlock cookie |
 | POST | `/api/verify` | — | multipart `screenshot` → verdict JSON অথবা error |
-| GET | `/api/links` | unlock cookie | `{links[], count, expires_at}` |
-| GET | `/api/admin/links` | `X-Admin-Token` | all links |
-| POST | `/api/admin/links` | `X-Admin-Token` | `{title, url, description?, tag?}` → 201 |
+| GET | `/api/links` | unlock cookie | `{links[], count, expires_at}` — প্রতিটা link-এ `slug`, `short_path`, `short_url` |
+| GET | `/api/admin/links` | `X-Admin-Token` | all links (short URL সহ) |
+| POST | `/api/admin/links` | `X-Admin-Token` | `{title, url, description?, tag?}` → 201, নতুন `slug` + `short_url` সহ |
 | PUT | `/api/admin/links/<id>` | `X-Admin-Token` | partial update |
 | DELETE | `/api/admin/links/<id>` | `X-Admin-Token` | delete |
+| GET | `/s/<slug>` | unlock cookie (redirect-এর জন্য) | verified → 302 target URL; না হলে 302 `/?s=<slug>`; অজানা code → 404 page |
 | GET | `/api/health` | — | `{ok, time}` |
 
 ---

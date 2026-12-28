@@ -218,6 +218,55 @@ class VaultTests(unittest.TestCase):
                 res = self.upload()
         self.assertTrue(res.get_json()["verified"])
 
+    # -- short links -------------------------------------------------------
+    def test_short_link_goes_to_gate_then_redirects_after_verify(self):
+        link = self.seed_link(title="Shorty", url="https://example.com/shorty")
+        slug = link["slug"]
+        self.assertRegex(slug, r"^[a-z0-9]{6}$")
+        self.assertEqual(link["short_path"], f"/s/{slug}")
+        self.assertTrue(link["short_url"].endswith(f"/s/{slug}"))
+
+        # not verified → bounced to the gate with the slug remembered
+        res = self.client.get(f"/s/{slug}")
+        self.assertEqual(res.status_code, 302)
+        self.assertEqual(res.headers["Location"], f"/?s={slug}")
+
+        # after a passing screenshot the unlock cookie exists → real redirect
+        with mock.patch.object(vault, "call_gemini_verify", return_value=dict(GOOD_VERDICT)):
+            self.upload()
+        res = self.client.get(f"/s/{slug}")
+        self.assertEqual(res.status_code, 302)
+        self.assertEqual(res.headers["Location"], "https://example.com/shorty")
+
+    def test_short_link_unknown_is_404_page(self):
+        res = self.client.get("/s/nosuch")
+        self.assertEqual(res.status_code, 404)
+        self.assertIn("text/html", res.headers["Content-Type"])
+        self.assertIn("Link not found", res.get_data(as_text=True))
+
+    def test_short_slugs_are_unique_and_links_api_exposes_them(self):
+        a = self.seed_link(title="A", url="https://example.com/a")
+        b = self.seed_link(title="B", url="https://example.com/b")
+        self.assertNotEqual(a["slug"], b["slug"])
+        with mock.patch.object(vault, "call_gemini_verify", return_value=dict(GOOD_VERDICT)):
+            self.upload()
+        res = self.client.get("/api/links")
+        links = res.get_json()["links"]
+        self.assertEqual({l["slug"] for l in links}, {a["slug"], b["slug"]})
+        for l in links:
+            self.assertTrue(l["short_url"].endswith(f"/s/{l['slug']}"))
+            self.assertTrue(l["short_path"].startswith("/s/"))
+
+    def test_legacy_links_without_slug_get_one_from_id(self):
+        Path(LINKS_FILE).write_text(
+            '[{"id":"abc123def0","title":"Old","url":"https://example.com/old","description":"","tag":"","added_at":""}]',
+            encoding="utf-8",
+        )
+        res = self.client.get("/admin").headers  # touch nothing, just ensure app alive
+        res = self.client.get("/s/abc123def0")
+        self.assertEqual(res.status_code, 302)
+        self.assertEqual(res.headers["Location"], "/?s=abc123def0")
+
     def test_ai_failure_returns_502(self):
         with mock.patch.object(vault, "call_gemini_verify", side_effect=vault.AiUnavailable("boom")):
             res = self.upload()

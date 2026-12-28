@@ -17,6 +17,7 @@
     chName: $('chName'),
     chHandle: $('chHandle'),
     chLink: $('chLink'),
+    shortNotice: $('shortNotice'),
     serverWarn: $('serverWarn'),
     verifyForm: $('verifyForm'),
     dropzone: $('dropzone'),
@@ -43,6 +44,8 @@
     verified: false,
     links: [],
     busy: false,
+    // /?s=<slug> — a shared short link sent the visitor here; after verify we go back to /s/<slug>
+    pendingShort: (new URLSearchParams(window.location.search).get('s') || '').replace(/[^a-z0-9]/gi, '').toLowerCase(),
   };
 
   const finePointer = window.matchMedia('(hover: hover) and (pointer: fine)').matches;
@@ -282,6 +285,12 @@
       }
 
       if (body.verified) {
+        if (state.pendingShort) {
+          showStatus('success', 'Verified — opening your link…', body.reason || 'Subscription confirmed.', body);
+          const dest = `/s/${encodeURIComponent(state.pendingShort)}`;
+          window.setTimeout(() => window.location.assign(dest), 900);
+          return;
+        }
         showStatus('success', 'Verified — welcome in.', body.reason || 'Subscription confirmed. Your links are unlocked.', body);
         await unlock(false);
       } else {
@@ -536,14 +545,29 @@
 
     await loadConfig();
 
-    // Returning visitor with a valid unlock cookie: open the vault quietly.
+    if (state.pendingShort) {
+      els.shortNotice.textContent = '🔗 A shared link is waiting — verify your subscription below and it opens automatically.';
+      els.shortNotice.hidden = false;
+    }
+
+    // Returning visitor with a valid unlock cookie: open the vault quietly,
+    // or continue straight to the shared short link they came for.
     try {
       const { res, body } = await api('/api/session');
       if (res.ok && body && body.verified) {
+        if (state.pendingShort) {
+          window.location.replace(`/s/${encodeURIComponent(state.pendingShort)}`);
+          return;
+        }
         await unlock(true);
       }
     } catch {
       /* offline or first paint — vault stays locked */
+    }
+
+    if (state.pendingShort && !state.verified) {
+      const verify = $('verify');
+      if (verify) verify.scrollIntoView({ behavior: 'auto', block: 'start' });
     }
   }
 

@@ -13,9 +13,11 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import html
 import json
 import os
 import re
+import secrets
 import threading
 import time
 import urllib.error
@@ -25,7 +27,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from flask import Flask, jsonify, make_response, redirect, request, send_from_directory
+from flask import Flask, jsonify, make_response, redirect, request, send_from_directory, url_for
 
 try:  # local dev convenience; on Vercel env vars come from project settings
     from dotenv import load_dotenv
@@ -55,6 +57,11 @@ GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{mode
 DEFAULT_CHANNEL_NAME = "Uzzal X Cheats"
 DEFAULT_CHANNEL_HANDLE = "@uzzalxcheats"
 DEFAULT_CHANNEL_URL = "https://www.youtube.com/@uzzalxcheats"
+
+# Short links: /s/<slug>. 32-char alphabet without 0/o/1/l/i so a shared code is unambiguous.
+SLUG_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
+SLUG_LEN = 6
+SLUG_RE = re.compile(r"^[a-z0-9]{3,24}$")
 
 CSP = (
     "default-src 'self'; "
@@ -230,6 +237,14 @@ def upstash_creds() -> tuple[str, str]:
     return "", ""
 
 
+def new_slug(taken: set[str]) -> str:
+    """A fresh short code that is not in `taken`."""
+    while True:
+        code = "".join(secrets.choice(SLUG_ALPHABET) for _ in range(SLUG_LEN))
+        if code not in taken:
+            return code
+
+
 def _clean_link(raw: dict) -> dict | None:
     if not isinstance(raw, dict):
         return None
@@ -237,8 +252,16 @@ def _clean_link(raw: dict) -> dict | None:
     url = str(raw.get("url") or "").strip()[:2000]
     if not title or not url:
         return None
+    link_id = str(raw.get("id") or uuid.uuid4().hex[:10])
+    slug = str(raw.get("slug") or "").strip().lower()
+    if not SLUG_RE.match(slug):
+        # legacy/seeded entries without a slug: derive one from the id (stable across reads)
+        slug = re.sub(r"[^a-z0-9]", "", link_id.lower())[:24]
+        if len(slug) < 3:
+            slug = uuid.uuid4().hex[:6]
     return {
-        "id": str(raw.get("id") or uuid.uuid4().hex[:10]),
+        "id": link_id,
+        "slug": slug,
         "title": title,
         "url": url,
         "description": str(raw.get("description") or "").strip()[:600],
@@ -346,8 +369,10 @@ class LinkStore:
 
     def add_link(self, fields: dict) -> dict:
         links = self._load()
+        taken = {str(item.get("slug") or "") for item in links}
         item = {
             "id": uuid.uuid4().hex[:10],
+            "slug": new_slug(taken),
             "title": fields["title"],
             "url": fields["url"],
             "description": fields.get("description", ""),
@@ -381,6 +406,41 @@ class LinkStore:
 
 def store() -> LinkStore:
     return LinkStore()
+
+
+def decorate_link(item: dict) -> dict:
+    """Attach the shareable short URL (/s/<slug>) to a stored link."""
+    slug = str(item.get("slug") or item.get("id") or "")
+    path = f"/s/{slug}"
+    base = env("PUBLIC_BASE_URL").strip().rstrip("/")
+    if not base:
+        base = request.host_url.rstrip("/")
+    out = dict(item)
+    out["short_path"] = path
+    out["short_url"] = f"{base}{path}" if base else path
+    return out
+
+
+def _short_missing_page(slug: str):
+    safe = html.escape(slug)
+    page = (
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+        "<meta name=\"robots\" content=\"noindex,nofollow\">"
+        "<title>Link not found</title><style>"
+        "body{margin:0;min-height:100vh;display:grid;place-items:center;background:#05060f;color:#eef1ff;"
+        "font:16px/1.5 system-ui,'Segoe UI',sans-serif;text-align:center;padding:24px}"
+        "main{max-width:420px}code{font-family:ui-monospace,Consolas,monospace;color:#7fd9ff}"
+        "a{display:inline-block;margin-top:18px;padding:.7rem 1.2rem;border-radius:12px;"
+        "border:1px solid rgba(140,160,255,.35);color:#eef1ff;text-decoration:none;font-weight:600}"
+        "a:hover{background:rgba(140,160,255,.12)}</style></head><body><main>"
+        "<h1>Link not found</h1>"
+        f"<p>No saved link matches <code>/s/{safe}</code>. It may have been deleted or the code is mistyped.</p>"
+        "<a href=\"/\">Back to the site</a></main></body></html>"
+    )
+    resp = make_response(page, 404)
+    resp.headers["Content-Type"] = "text/html; charset=utf-8"
+    return resp
 
 
 # ---------------------------------------------------------------------------
@@ -693,6 +753,39 @@ def favicon():
     return ("", 204)
 
 
+@app.route("/s/<slug>", methods=["GET"])
+def short_redirect(slug: str):
+    """Shareable short link.
+
+    Verified visitor (unlock cookie) → straight to the saved destination.
+    Not verified → open the gate at /?s=<slug>; after the screenshot passes,
+    the gate page comes back here and this route forwards to the destination.
+    """
+    code = str(slug or "").strip().lower()
+    if not SLUG_RE.match(code):
+        return _short_missing_page(code)
+    try:
+        links = store().list_links()
+    except StorageError as exc:
+        app.logger.error("store unavailable on short link: %s", exc)
+        return _short_missing_page(code)
+    target = next((item for item in links if item.get("slug") == code), None)
+    if target is None:  # legacy entries addressed by id
+        target = next((item for item in links if item.get("id") == code), None)
+    if target is None:
+        return _short_missing_page(code)
+
+    if not read_token(request.cookies.get(COOKIE_NAME, ""), "unlock"):
+        resp = redirect(f"/?s={code}", code=302)
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    resp = redirect(target["url"], code=302)
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    return resp
+
+
 @app.route("/api/health", methods=["GET"])
 def api_health():
     return jsonify(ok=True, time=int(time.time()))
@@ -858,7 +951,7 @@ def api_links():
     except StorageError as exc:
         app.logger.error("store unavailable: %s", exc)
         return jsonify(error="storage_unavailable", message="Link storage is unavailable right now."), 503
-    return jsonify(links=links, count=len(links), expires_at=int(payload["exp"]))
+    return jsonify(links=[decorate_link(item) for item in links], count=len(links), expires_at=int(payload["exp"]))
 
 
 # ---------------------------------------------------------------------------
@@ -894,7 +987,7 @@ def admin_list_links():
     except StorageError as exc:
         app.logger.error("store unavailable: %s", exc)
         return jsonify(error="storage_unavailable", message="Link storage is unavailable right now."), 503
-    return jsonify(links=links, count=len(links), backend=store().backend)
+    return jsonify(links=[decorate_link(item) for item in links], count=len(links), backend=store().backend)
 
 
 @app.route("/api/admin/links", methods=["POST"])
@@ -910,7 +1003,7 @@ def admin_add_link():
     except StorageError as exc:
         app.logger.error("store write failed: %s", exc)
         return jsonify(error="storage_unavailable", message="Could not save the link right now."), 503
-    return jsonify(link=item), 201
+    return jsonify(link=decorate_link(item)), 201
 
 
 @app.route("/api/admin/links/<link_id>", methods=["PUT", "PATCH"])
@@ -930,7 +1023,7 @@ def admin_update_link(link_id: str):
         return jsonify(error="storage_unavailable", message="Could not update the link right now."), 503
     if item is None:
         return jsonify(error="not_found", message="No link with that id."), 404
-    return jsonify(link=item)
+    return jsonify(link=decorate_link(item))
 
 
 @app.route("/api/admin/links/<link_id>", methods=["DELETE"])
