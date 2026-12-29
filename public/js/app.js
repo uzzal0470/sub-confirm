@@ -34,10 +34,14 @@
     verifyBtn: $('verifyBtn'),
     verifyStatus: $('verifyStatus'),
     vaultTitle: $('vaultTitle'),
-    lockBtn: $('lockBtn'),
     vaultLocked: $('vaultLocked'),
-    vaultGrid: $('vaultGrid'),
-    vaultEmpty: $('vaultEmpty'),
+    vaultLockedText: $('vaultLockedText'),
+    linkReveal: $('linkReveal'),
+    revealTitle: $('revealTitle'),
+    revealUrl: $('revealUrl'),
+    revealOpen: $('revealOpen'),
+    revealCopy: $('revealCopy'),
+    revealNote: $('revealNote'),
     year: $('year'),
   };
 
@@ -158,12 +162,14 @@
     }
     state.gate = body;
     if (body.already_verified) {
-      state.redirecting = true;
-      window.location.replace(`/s/${encodeURIComponent(state.pendingShort)}`);
+      state.verified = true;
+      showShortNotice('✅ You already completed this link’s task — your link stays unlocked below.');
+      els.verifyForm.hidden = true;
+      if (body.target_url) revealLink(body.target_url, body.link_title);
       return;
     }
     if (body.video) renderTask(body.video, body.link_title);
-    else showShortNotice('🔗 A shared link is waiting — verify your subscription below and it opens automatically.');
+    else showShortNotice('🔗 A shared link is waiting — complete the subscription check below and the link unlocks right here.');
   }
 
   function showShortNotice(text) {
@@ -356,14 +362,13 @@
       }
 
       if (body.verified) {
+        state.verified = true;
+        showStatus('success', 'Verified — your link is unlocked.', body.reason || 'Task confirmed.', body);
         if (state.pendingShort) {
-          showStatus('success', 'Verified — opening your link…', body.reason || 'Subscription confirmed.', body);
-          const dest = `/s/${encodeURIComponent(state.pendingShort)}`;
-          window.setTimeout(() => window.location.assign(dest), 900);
-          return;
+          revealLink(body.target_url || '', body.link_title || state.gate?.link_title || '');
+        } else {
+          showStatus('error', 'No link selected.', 'Open a short link shared by the owner to unlock its link.');
         }
-        showStatus('success', 'Verified — welcome in.', body.reason || 'Subscription confirmed. Your links are unlocked.', body);
-        await unlock(false);
       } else {
         showStatus(
           'error',
@@ -400,102 +405,58 @@
     }
   }
 
-  // ------------------------------------------------------------------ vault
+  // ------------------------------------------------------------------ unlocked link reveal
 
-  function setVaultState(unlocked, linkCount) {
-    if (!unlocked) {
-      els.vaultLocked.hidden = false;
-      els.vaultEmpty.hidden = true;
-      els.vaultGrid.hidden = true;
-      els.vaultGrid.replaceChildren();
-      els.vaultTitle.textContent = 'Locked until verified.';
-      els.lockBtn.hidden = true;
-      return;
-    }
+  function revealLink(url, title) {
+    if (!url) return;
     els.vaultLocked.hidden = true;
-    els.lockBtn.hidden = false;
-    if (linkCount === 0) {
-      els.vaultEmpty.hidden = false;
-      els.vaultGrid.hidden = true;
-      els.vaultTitle.textContent = 'Unlocked — the vault is empty.';
-    } else {
-      els.vaultEmpty.hidden = true;
-      els.vaultGrid.hidden = false;
-      els.vaultTitle.textContent = 'Unlocked — pick your link.';
-    }
-  }
-
-  async function unlock(silent) {
-    const { res, body } = await api('/api/links');
-    if (res.status === 401 || !body) {
-      if (res.status === 401) setVaultState(false);
-      else if (!silent) showStatus('error', 'Could not load links.', 'The vault is temporarily unavailable. Try again shortly.');
-      return;
-    }
-    if (!res.ok || !Array.isArray(body.links)) {
-      if (!silent) showStatus('error', 'Could not load links.', body.message || 'The vault is temporarily unavailable. Try again shortly.');
-      return;
-    }
-
-    state.verified = true;
-    state.links = body.links;
-    renderLinks(body.links);
-    setVaultState(true, body.links.length);
+    els.linkReveal.hidden = false;
+    els.vaultTitle.textContent = 'Task complete — your link is ready.';
+    els.revealTitle.textContent = title ? `Unlocked: ${title}` : 'Your link is unlocked';
+    els.revealUrl.textContent = url;
+    els.revealOpen.href = url;
+    els.revealNote.textContent = 'This link is revealed only on this page after its task passed.';
     document.body.classList.add('unlocked');
     window.dispatchEvent(new CustomEvent('vault:unlocked'));
+    const vault = $('vault');
+    if (vault) vault.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'start' });
+  }
 
-    if (!silent) {
-      const vault = $('vault');
-      if (vault) vault.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'start' });
+  function showPrivateState() {
+    // Direct visit (no ?s=<slug>): nothing to unlock, no list of saved links is ever shown.
+    els.vaultLocked.hidden = false;
+    els.linkReveal.hidden = true;
+    els.vaultTitle.textContent = 'Private. Opens only through a shared link.';
+    if (els.vaultLockedText) {
+      els.vaultLockedText.textContent =
+        'Links are shared privately by the owner. Open the short link they sent you, complete the task shown there, and the link unlocks right on that page.';
     }
+    showShortNotice('🔒 No link opened. This page only unlocks a link when you arrive through the owner’s short link (/s/…).');
+    els.verifyForm.hidden = true;
   }
 
-  function lockUI() {
-    state.verified = false;
-    state.links = [];
-    document.body.classList.remove('unlocked');
-    setVaultState(false);
-    window.dispatchEvent(new CustomEvent('vault:locked'));
-  }
-
-  function renderLinks(links) {
-    els.vaultGrid.replaceChildren();
-    links.forEach((link, index) => {
-      const card = el('article', 'link-card tilt');
-      card.style.animationDelay = `${Math.min(index * 55, 440)}ms`;
-
-      const top = el('div', 'link-card-top');
-      top.append(el('span', 'chip', link.tag || 'link'));
-      top.append(el('span', 'link-host', link.video_id ? 'task: like + comment' : 'task: subscribed'));
-
-      const title = el('h3', '', link.title || 'Untitled link');
-      card.append(top, title);
-
-      if (link.description) card.append(el('p', 'link-desc', link.description));
-      if (link.video_title) card.append(el('p', 'link-desc', `Video task: ${link.video_title}`));
-
-      // The destination URL is never sent to visitors before the task passes —
-      // this opens the short link, which runs the like + comment gate first.
-      const open = el('a', 'link-open', 'Open link');
-      open.href = link.short_path || link.short_url || '#';
-      card.append(open);
-
-      attachTilt(card);
-      els.vaultGrid.append(card);
-    });
-  }
-
-  async function onLockAgain() {
+  async function copyLink(text, button) {
     try {
-      await api('/api/session/clear', { method: 'POST' });
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.append(ta);
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
+      }
+      button.textContent = 'Copied ✓';
+      window.setTimeout(() => {
+        button.textContent = 'Copy link';
+      }, 1600);
     } catch {
-      /* cookie clears server-side only; UI still locks locally */
+      /* clipboard blocked — URL stays visible for manual copy */
     }
-    lockUI();
-    els.verifyStatus.hidden = true;
-    window.dispatchEvent(new CustomEvent('vault:locked'));
-    const verify = $('verify');
-    if (verify) verify.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'start' });
   }
 
   // ------------------------------------------------------------------ 3D pointer tilt on cards
@@ -603,7 +564,7 @@
       window.addEventListener(name, (event) => event.preventDefault());
     });
 
-    els.lockBtn.addEventListener('click', onLockAgain);
+    els.revealCopy.addEventListener('click', () => copyLink(els.revealUrl.textContent || '', els.revealCopy));
 
     document.querySelectorAll('.tilt').forEach(attachTilt);
   }
@@ -617,22 +578,14 @@
 
     await loadConfig();
 
-    if (state.pendingShort) await loadGate();
-    if (state.redirecting) return;
-
-    // Returning visitor with a valid unlock cookie: open the vault quietly.
-    try {
-      const { res, body } = await api('/api/session');
-      if (res.ok && body && body.verified && !state.redirecting) {
-        await unlock(true);
+    if (state.pendingShort) {
+      await loadGate();
+      if (!state.verified && !state.gateMissing) {
+        const verify = $('verify');
+        if (verify) verify.scrollIntoView({ behavior: 'auto', block: 'start' });
       }
-    } catch {
-      /* offline or first paint — vault stays locked */
-    }
-
-    if (state.pendingShort && !state.verified && !state.gateMissing) {
-      const verify = $('verify');
-      if (verify) verify.scrollIntoView({ behavior: 'auto', block: 'start' });
+    } else {
+      showPrivateState();
     }
   }
 

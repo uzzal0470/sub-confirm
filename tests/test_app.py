@@ -163,15 +163,11 @@ class VaultTests(unittest.TestCase):
         # session endpoint agrees
         self.assertTrue(self.client.get("/api/session").get_json()["verified"])
 
-        # links now readable
+        # a plain channel token (no short-link slug) never lists any saved link
         res = self.client.get("/api/links")
         self.assertEqual(res.status_code, 200)
-        links = res.get_json()["links"]
-        self.assertEqual(len(links), 1)
-        self.assertEqual(links[0]["title"], "Secret")
-        self.assertTrue(links[0]["short_path"].startswith("/s/"))
-        # the destination URL is never exposed to visitors — only via the gated short link
-        self.assertNotIn("url", links[0])
+        self.assertEqual(res.get_json()["links"], [])
+        self.assertEqual(res.get_json()["count"], 0)
 
         # tampered cookie is rejected
         self.client.set_cookie("vault_pass", "tampered.signature")
@@ -269,18 +265,23 @@ class VaultTests(unittest.TestCase):
         self.assertIn("text/html", res.headers["Content-Type"])
         self.assertIn("Link not found", res.get_data(as_text=True))
 
-    def test_short_slugs_are_unique_and_links_api_exposes_them(self):
+    def test_short_slugs_are_unique_and_not_listed_publicly(self):
         a = self.seed_link(title="A", url="https://example.com/a")
         b = self.seed_link(title="B", url="https://example.com/b")
         self.assertNotEqual(a["slug"], b["slug"])
+
+        # admin sees both short links
+        admin_links = self.client.get("/api/admin/links", headers=ADMIN).get_json()["links"]
+        self.assertEqual({l["slug"] for l in admin_links}, {a["slug"], b["slug"]})
+        for l in admin_links:
+            self.assertTrue(l["short_url"].endswith(f"/s/{l['slug']}"))
+            self.assertTrue(l["short_path"].startswith("/s/"))
+
+        # direct visitor (even after a plain channel verify) gets no list at all
         with mock.patch.object(vault, "call_gemini_verify", return_value=dict(GOOD_VERDICT)):
             self.upload()
         res = self.client.get("/api/links")
-        links = res.get_json()["links"]
-        self.assertEqual({l["slug"] for l in links}, {a["slug"], b["slug"]})
-        for l in links:
-            self.assertTrue(l["short_url"].endswith(f"/s/{l['slug']}"))
-            self.assertTrue(l["short_path"].startswith("/s/"))
+        self.assertEqual(res.get_json()["links"], [])
 
     def test_legacy_links_without_slug_get_one_from_id(self):
         Path(LINKS_FILE).write_text(
@@ -519,16 +520,31 @@ class VaultTests(unittest.TestCase):
         ):
             self.assertFalse(self.upload(slug=slug).get_json()["verified"])
 
-        # all good → token bound to this slug → redirect fires
+        # the task is not complete yet: gate stays locked, no destination URL in the brief
+        brief = self.client.get(f"/api/gate/{slug}").get_json()
+        self.assertFalse(brief["already_verified"])
+        self.assertNotIn("target_url", brief)
+
+        # all good → token bound to this slug; verify response reveals ONLY this link
         with mock.patch.object(vault, "call_gemini_verify", return_value=dict(self.TASK_VERDICT)):
             res = self.upload(slug=slug)
-        self.assertTrue(res.get_json()["verified"])
-        self.assertEqual(res.get_json()["checks"]["liked"], True)
-        self.assertEqual(res.get_json()["checks"]["commented"], True)
+        body = res.get_json()
+        self.assertTrue(body["verified"])
+        self.assertEqual(body["checks"]["liked"], True)
+        self.assertEqual(body["checks"]["commented"], True)
+        self.assertEqual(body["target_url"], "https://example.com/reward")
+
+        # gate brief now reveals the destination; /api/links shows only this link
+        brief = self.client.get(f"/api/gate/{slug}").get_json()
+        self.assertTrue(brief["already_verified"])
+        self.assertEqual(brief["target_url"], "https://example.com/reward")
+        listed = self.client.get("/api/links").get_json()["links"]
+        self.assertEqual([l["slug"] for l in listed], [slug])
+
+        # short link itself still redirects
         res = self.client.get(f"/s/{slug}")
         self.assertEqual(res.status_code, 302)
         self.assertEqual(res.headers["Location"], "https://example.com/reward")
-        self.assertEqual(self.client.get(f"/api/gate/{slug}").get_json()["already_verified"], True)
 
     def test_task_token_does_not_unlock_other_task_links(self):
         a = self.seed_link(title="A", url="https://example.com/a", video_url="https://youtu.be/dQw4w9WgXcQ")

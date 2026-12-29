@@ -1025,11 +1025,12 @@ def api_gate(slug: str):
         return jsonify(error="link_not_found", message="No saved link matches this short code."), 404
     payload = read_token(request.cookies.get(COOKIE_NAME, ""), "unlock")
     has_video = bool(target.get("video_id"))
-    return jsonify(
+    already_verified = _link_unlocked_for(payload, target)
+    body = dict(
         slug=str(target.get("slug") or code),
         link_title=target.get("title") or "",
         mode="task" if has_video else "channel",
-        already_verified=_link_unlocked_for(payload, target),
+        already_verified=already_verified,
         video=(
             {
                 "url": target.get("video_url") or YT_WATCH_URL.format(vid=target["video_id"]),
@@ -1042,6 +1043,10 @@ def api_gate(slug: str):
             else None
         ),
     )
+    # The destination URL is revealed only after this exact link's task has passed.
+    if already_verified:
+        body["target_url"] = target.get("url") or ""
+    return jsonify(body)
 
 
 @app.route("/api/health", methods=["GET"])
@@ -1198,6 +1203,9 @@ def api_verify():
             },
         }
         unlock_slug = str(link.get("slug") or "")
+        payload["link_title"] = link.get("title") or ""
+        if link:
+            payload["target_url"] = link.get("url") or ""
     else:
         # Channel subscription gate (vault landing page, or legacy links without a video).
         verdict = apply_channel_guard(coerce_verdict(raw), s)
@@ -1226,7 +1234,10 @@ def api_verify():
                 "min_confidence": s["min_confidence"],
             },
         }
-        unlock_slug = ""
+        unlock_slug = str(link.get("slug") or "") if link else ""
+        if link:
+            payload["link_title"] = link.get("title") or ""
+            payload["target_url"] = link.get("url") or ""
 
     if not passed:
         payload["message"] = "Verification failed — check the reasons below and try again."
@@ -1234,7 +1245,7 @@ def api_verify():
 
     ttl_seconds = int(s["session_hours"] * 3600)
     token = make_token("unlock", ttl_seconds, {"slug": unlock_slug})
-    payload["message"] = "Verified. Link unlocked." if task_mode else "Verified. Links unlocked."
+    payload["message"] = "Verified. Link unlocked." if link else "Verified."
     payload["expires_at"] = int(time.time()) + ttl_seconds
     resp = make_response(jsonify(payload), 200)
     resp.set_cookie(
@@ -1251,20 +1262,27 @@ def api_verify():
 
 @app.route("/api/links", methods=["GET"])
 def api_links():
+    """Only the single short link whose task was completed for this token is returned.
+    A plain unlock token (no short-link slug) gets an empty list — there is no public listing."""
     payload = read_token(request.cookies.get(COOKIE_NAME, ""), "unlock")
     if not payload:
         return (
-            jsonify(error="verification_required", message="Submit a subscription screenshot to unlock the links."),
+            jsonify(error="verification_required", message="Complete the task on a shared short link first."),
             401,
         )
+    slug = str(payload.get("slug") or "").strip().lower()
+    if not slug:
+        return jsonify(links=[], count=0, expires_at=int(payload["exp"]))
     try:
-        links = store().list_links()
+        target = find_link_by_slug(slug)
     except StorageError as exc:
         app.logger.error("store unavailable: %s", exc)
         return jsonify(error="storage_unavailable", message="Link storage is unavailable right now."), 503
+    if target is None or not _link_unlocked_for(payload, target):
+        return jsonify(links=[], count=0, expires_at=int(payload["exp"]))
     return jsonify(
-        links=[public_link(item) for item in links],
-        count=len(links),
+        links=[public_link(target)],
+        count=1,
         expires_at=int(payload["exp"]),
     )
 

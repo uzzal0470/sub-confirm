@@ -228,30 +228,32 @@
       </div>
     </section>
 
-    <!-- ============================== VAULT ============================= -->
+    <!-- ============================== UNLOCKED LINK ==================== -->
     <section id="vault" class="section">
       <div class="section-inner">
         <div class="vault-head">
           <div>
-            <p class="eyebrow reveal">The vault</p>
-            <h2 class="section-title" id="vaultTitle">Locked until verified.</h2>
+            <p class="eyebrow reveal">Your link</p>
+            <h2 class="section-title" id="vaultTitle">Private. Opens only through a shared link.</h2>
           </div>
-          <button id="lockBtn" class="btn btn-ghost btn-sm" type="button" hidden>Lock again</button>
         </div>
 
         <div id="vaultLocked" class="locked-panel glass">
           <div class="lock-orb" aria-hidden="true">🔒</div>
-          <h3>The links are hidden behind the gate.</h3>
-          <p>Finish the subscription check above and the saved links appear here instantly.</p>
-          <a class="btn btn-ghost btn-sm" href="#verify">Back to verification</a>
+          <h3>No link selected.</h3>
+          <p id="vaultLockedText">Links are shared privately by the owner. Open the short link they sent you, complete the task shown there, and the link unlocks right on that page.</p>
         </div>
 
-        <div id="vaultGrid" class="link-grid" hidden></div>
-
-        <div id="vaultEmpty" class="locked-panel glass" hidden>
-          <div class="lock-orb" aria-hidden="true">✦</div>
-          <h3>Unlocked — but the vault is empty.</h3>
-          <p>No links have been saved yet. The owner can add them from the admin panel.</p>
+        <div id="linkReveal" class="locked-panel glass link-reveal" hidden>
+          <div class="lock-orb" aria-hidden="true">🔓</div>
+          <p class="task-kicker">Task complete</p>
+          <h3 id="revealTitle">Your link is unlocked</h3>
+          <p id="revealUrl" class="reveal-url"></p>
+          <div class="reveal-actions">
+            <a id="revealOpen" class="btn btn-primary" href="#" target="_blank" rel="noopener noreferrer">Open link <span aria-hidden="true">→</span></a>
+            <button id="revealCopy" class="btn btn-ghost btn-sm" type="button">Copy link</button>
+          </div>
+          <p id="revealNote" class="tiny"></p>
         </div>
       </div>
     </section>
