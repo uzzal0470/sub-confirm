@@ -65,19 +65,21 @@ class VaultTests(unittest.TestCase):
         self.client = vault.app.test_client()
 
     # -- helpers -----------------------------------------------------------
-    def upload(self, data=PNG_BYTES, filename="proof.png", content_type="image/png"):
+    def upload(self, data=PNG_BYTES, filename="proof.png", content_type="image/png", slug=None):
+        form = {"screenshot": (io.BytesIO(data), filename, content_type)}
+        if slug:
+            form["slug"] = slug
         return self.client.post(
             "/api/verify",
-            data={"screenshot": (io.BytesIO(data), filename, content_type)},
+            data=form,
             content_type="multipart/form-data",
         )
 
-    def seed_link(self, title="Secret", url="https://example.com/secret"):
-        res = self.client.post(
-            "/api/admin/links",
-            json={"title": title, "url": url, "description": "seeded", "tag": "test"},
-            headers=ADMIN,
-        )
+    def seed_link(self, title="Secret", url="https://example.com/secret", video_url=None):
+        payload = {"title": title, "url": url, "description": "seeded", "tag": "test"}
+        if video_url is not None:
+            payload["video_url"] = video_url
+        res = self.client.post("/api/admin/links", json=payload, headers=ADMIN)
         self.assertEqual(res.status_code, 201)
         return res.get_json()["link"]
 
@@ -166,7 +168,10 @@ class VaultTests(unittest.TestCase):
         self.assertEqual(res.status_code, 200)
         links = res.get_json()["links"]
         self.assertEqual(len(links), 1)
-        self.assertEqual(links[0]["url"], "https://example.com/secret")
+        self.assertEqual(links[0]["title"], "Secret")
+        self.assertTrue(links[0]["short_path"].startswith("/s/"))
+        # the destination URL is never exposed to visitors — only via the gated short link
+        self.assertNotIn("url", links[0])
 
         # tampered cookie is rejected
         self.client.set_cookie("vault_pass", "tampered.signature")
@@ -403,6 +408,161 @@ class VaultTests(unittest.TestCase):
         self.assertEqual(out["confidence"], 100)
         self.assertEqual(len(out["visible_channel"]), 120)
         self.assertEqual(out["evidence"], "")
+        self.assertEqual(out["channel_subscribe_state"], "not_visible")
+        self.assertFalse(out["liked"])
+
+    # -- per-link like + comment task (setup video) -------------------------
+    TASK_VERDICT = {
+        "is_youtube_screenshot": True,
+        "subscribed": True,
+        "channel_matched": True,
+        "confidence": 91,
+        "visible_channel": "Test Channel (@testchannel)",
+        "video_matched": True,
+        "liked": True,
+        "commented": True,
+        "channel_subscribe_state": "subscribed",
+        "evidence": "Filled thumbs-up and posted comment visible on the target video.",
+        "reason": "Like and comment confirmed.",
+    }
+
+    def test_parse_youtube_video_id_variants(self):
+        cases = {
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ": "dQw4w9WgXcQ",
+            "https://youtu.be/dQw4w9WgXcQ?t=5": "dQw4w9WgXcQ",
+            "https://www.youtube.com/shorts/dQw4w9WgXcQ": "dQw4w9WgXcQ",
+            "https://www.youtube.com/live/dQw4w9WgXcQ": "dQw4w9WgXcQ",
+            "https://www.youtube.com/embed/dQw4w9WgXcQ": "dQw4w9WgXcQ",
+            "https://m.youtube.com/watch?app=desktop&v=dQw4w9WgXcQ": "dQw4w9WgXcQ",
+        }
+        for url, vid in cases.items():
+            self.assertEqual(vault.parse_youtube_video_id(url), vid, url)
+        for bad in ("", "https://example.com/watch?v=dQw4w9WgXcQ", "https://www.youtube.com/", "nope"):
+            self.assertIsNone(vault.parse_youtube_video_id(bad), bad)
+
+    def test_admin_add_link_with_video_canonicalizes_it(self):
+        with mock.patch.object(vault, "resolve_video", wraps=vault.resolve_video), mock.patch.object(
+            vault.urllib.request, "urlopen", side_effect=OSError("offline")
+        ):
+            link = self.seed_link(video_url="https://youtu.be/dQw4w9WgXcQ")
+        self.assertEqual(link["video_id"], "dQw4w9WgXcQ")
+        self.assertEqual(link["video_url"], "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+        self.assertIn("i.ytimg.com/vi/dQw4w9WgXcQ", link["video_thumbnail"])
+
+    def test_admin_rejects_non_youtube_video_url(self):
+        for bad in ("https://vimeo.com/12345", "javascript:alert(1)", "not a url", "https://youtu.be/short"):
+            res = self.client.post(
+                "/api/admin/links",
+                json={"title": "Bad", "url": "https://example.com/x", "video_url": bad},
+                headers=ADMIN,
+            )
+            self.assertEqual(res.status_code, 400, msg=bad)
+
+    def test_admin_can_edit_and_clear_video_url(self):
+        link = self.seed_link(video_url="https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+        with mock.patch.object(vault.urllib.request, "urlopen", side_effect=OSError("offline")):
+            res = self.client.put(
+                f"/api/admin/links/{link['id']}",
+                json={"video_url": "https://www.youtube.com/shorts/abcdefghijk"},
+                headers=ADMIN,
+            )
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(res.get_json()["link"]["video_id"], "abcdefghijk")
+            res = self.client.put(f"/api/admin/links/{link['id']}", json={"video_url": ""}, headers=ADMIN)
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(res.get_json()["link"]["video_id"], "")
+
+    def test_gate_endpoint_returns_task_video_not_destination(self):
+        link = self.seed_link(
+            title="Task link",
+            url="https://example.com/hidden-dest",
+            video_url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        )
+        res = self.client.get(f"/api/gate/{link['slug']}")
+        self.assertEqual(res.status_code, 200)
+        body = res.get_json()
+        self.assertEqual(body["mode"], "task")
+        self.assertFalse(body["already_verified"])
+        self.assertEqual(body["video"]["id"], "dQw4w9WgXcQ")
+        self.assertEqual(body["video"]["url"], "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+        self.assertNotIn("hidden-dest", res.get_data(as_text=True))
+        self.assertEqual(self.client.get("/api/gate/nosuch").status_code, 404)
+
+    def test_task_link_requires_like_and_comment_then_redirects(self):
+        link = self.seed_link(url="https://example.com/reward", video_url="https://youtu.be/dQw4w9WgXcQ")
+        slug = link["slug"]
+
+        # click short link → gate
+        res = self.client.get(f"/s/{slug}")
+        self.assertEqual(res.status_code, 302)
+        self.assertEqual(res.headers["Location"], f"/?s={slug}")
+
+        # missing like → fails, no cookie
+        with mock.patch.object(vault, "call_gemini_verify", return_value=dict(self.TASK_VERDICT, liked=False)) as gem:
+            res = self.upload(slug=slug)
+        self.assertFalse(res.get_json()["verified"])
+        self.assertEqual(res.get_json()["mode"], "task")
+        self.assertNotIn("vault_pass", res.headers.get("Set-Cookie", ""))
+        self.assertIsNotNone(gem.call_args.args[2])  # target link passed to the AI checker
+
+        # missing comment → fails
+        with mock.patch.object(vault, "call_gemini_verify", return_value=dict(self.TASK_VERDICT, commented=False)):
+            self.assertFalse(self.upload(slug=slug).get_json()["verified"])
+
+        # wrong video → fails
+        with mock.patch.object(vault, "call_gemini_verify", return_value=dict(self.TASK_VERDICT, video_matched=False)):
+            self.assertFalse(self.upload(slug=slug).get_json()["verified"])
+
+        # subscribe button visibly red → fails
+        with mock.patch.object(
+            vault, "call_gemini_verify", return_value=dict(self.TASK_VERDICT, channel_subscribe_state="not_subscribed")
+        ):
+            self.assertFalse(self.upload(slug=slug).get_json()["verified"])
+
+        # all good → token bound to this slug → redirect fires
+        with mock.patch.object(vault, "call_gemini_verify", return_value=dict(self.TASK_VERDICT)):
+            res = self.upload(slug=slug)
+        self.assertTrue(res.get_json()["verified"])
+        self.assertEqual(res.get_json()["checks"]["liked"], True)
+        self.assertEqual(res.get_json()["checks"]["commented"], True)
+        res = self.client.get(f"/s/{slug}")
+        self.assertEqual(res.status_code, 302)
+        self.assertEqual(res.headers["Location"], "https://example.com/reward")
+        self.assertEqual(self.client.get(f"/api/gate/{slug}").get_json()["already_verified"], True)
+
+    def test_task_token_does_not_unlock_other_task_links(self):
+        a = self.seed_link(title="A", url="https://example.com/a", video_url="https://youtu.be/dQw4w9WgXcQ")
+        b = self.seed_link(title="B", url="https://example.com/b", video_url="https://youtu.be/abcdefghijk")
+        with mock.patch.object(vault, "call_gemini_verify", return_value=dict(self.TASK_VERDICT)):
+            self.assertTrue(self.upload(slug=a["slug"]).get_json()["verified"])
+        # A opens…
+        res = self.client.get(f"/s/{a['slug']}")
+        self.assertEqual(res.headers["Location"], "https://example.com/a")
+        # …B still needs its own like + comment task
+        res = self.client.get(f"/s/{b['slug']}")
+        self.assertEqual(res.status_code, 302)
+        self.assertEqual(res.headers["Location"], f"/?s={b['slug']}")
+        self.assertFalse(self.client.get(f"/api/gate/{b['slug']}").get_json()["already_verified"])
+
+    def test_task_prompt_names_target_video(self):
+        s = vault.get_settings()
+        link = {
+            "video_id": "dQw4w9WgXcQ",
+            "video_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "video_title": "Setup Guide",
+            "video_author": "Test Channel",
+        }
+        system_text, user_text = vault.build_verify_prompts(s, link)
+        self.assertIn("LIKED and COMMENTED", user_text)
+        self.assertIn("Setup Guide", user_text)
+        self.assertIn("dQw4w9WgXcQ", user_text)
+        self.assertIn("commented", system_text.lower())
+
+    def test_legacy_link_without_video_still_uses_channel_gate(self):
+        link = self.seed_link(url="https://example.com/legacy")
+        body = self.client.get(f"/api/gate/{link['slug']}").get_json()
+        self.assertEqual(body["mode"], "channel")
+        self.assertIsNone(body["video"])
 
 
 if __name__ == "__main__":

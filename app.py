@@ -63,12 +63,42 @@ SLUG_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
 SLUG_LEN = 6
 SLUG_RE = re.compile(r"^[a-z0-9]{3,24}$")
 
+# Setup-video task: every link can carry one YouTube video the visitor must like + comment on.
+YT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+YT_URL_PATTERNS = (
+    re.compile(r"(?:youtube\.com|youtube-nocookie\.com)/watch\?(?:[^#]*&)?v=([A-Za-z0-9_-]{11})"),
+    re.compile(r"youtu\.be/([A-Za-z0-9_-]{11})"),
+    re.compile(r"youtube\.com/shorts/([A-Za-z0-9_-]{11})"),
+    re.compile(r"youtube\.com/live/([A-Za-z0-9_-]{11})"),
+    re.compile(r"youtube\.com/embed/([A-Za-z0-9_-]{11})"),
+)
+YT_WATCH_URL = "https://www.youtube.com/watch?v={vid}"
+YT_THUMB_URL = "https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+YT_OEMBED_URL = "https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={vid}&format=json"
+
+# Visitor page: three.js CDN + the brijmohan.org ad units (which pull creatives from arbitrary
+# https hosts, hence the https: entries for img/connect/frame and inline script tolerance).
 CSP = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://brijmohan.org https://*.brijmohan.org; "
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://brijmohan.org https://*.brijmohan.org; "
+    "font-src 'self' https://fonts.gstatic.com data:; "
+    "img-src 'self' data: blob: https://i.ytimg.com https:; "
+    "connect-src 'self' https:; "
+    "frame-src 'self' https:; "
+    "worker-src 'self' blob:; "
+    "frame-ancestors 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'"
+)
+
+# Admin panel: no ads, no third-party scripts.
+ADMIN_CSP = (
     "default-src 'self'; "
     "script-src 'self' https://cdn.jsdelivr.net; "
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
     "font-src 'self' https://fonts.gstatic.com data:; "
-    "img-src 'self' data: blob:; "
+    "img-src 'self' data: blob: https://i.ytimg.com; "
     "connect-src 'self'; "
     "frame-ancestors 'none'; "
     "base-uri 'self'; "
@@ -181,9 +211,11 @@ def _b64d(text: str) -> bytes:
     return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
 
 
-def make_token(scope: str, ttl_seconds: int) -> str:
+def make_token(scope: str, ttl_seconds: int, extra: dict | None = None) -> str:
     secret = signing_secret()
     payload = {"s": scope, "exp": int(time.time()) + int(ttl_seconds), "n": uuid.uuid4().hex[:8]}
+    if extra:
+        payload.update(extra)
     raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     sig = hmac.new(secret.encode("utf-8"), raw, hashlib.sha256).digest()
     return f"{_b64e(raw)}.{_b64e(sig)}"
@@ -237,6 +269,51 @@ def upstash_creds() -> tuple[str, str]:
     return "", ""
 
 
+def parse_youtube_video_id(url: str) -> str | None:
+    """Pull the 11-char video id out of a YouTube watch / shorts / live / embed / youtu.be URL."""
+    text = str(url or "").strip()
+    if not text:
+        return None
+    if YT_ID_RE.match(text):
+        return text
+    for pattern in YT_URL_PATTERNS:
+        match = pattern.search(text)
+        if match:
+            return match.group(1)
+    return None
+
+
+def resolve_video(video_url: str) -> dict:
+    """Canonical video info for a setup-video URL. oEmbed (no API key) fills title/author/thumb;
+    if the lookup fails the link still saves and the video id alone drives the AI check."""
+    vid = parse_youtube_video_id(video_url)
+    if not vid:
+        return {"video_url": "", "video_id": "", "video_title": "", "video_author": "", "video_thumbnail": ""}
+    info = {
+        "video_url": YT_WATCH_URL.format(vid=vid),
+        "video_id": vid,
+        "video_title": "",
+        "video_author": "",
+        "video_thumbnail": YT_THUMB_URL.format(vid=vid),
+    }
+    try:
+        req = urllib.request.Request(
+            YT_OEMBED_URL.format(vid=vid),
+            headers={"User-Agent": "Mozilla/5.0 (compatible; UzzalXCheatsVault/1.0)", "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=6) as res:
+            data = json.loads(res.read().decode("utf-8", "replace"))
+        if isinstance(data, dict):
+            info["video_title"] = str(data.get("title") or "").strip()[:180]
+            info["video_author"] = str(data.get("author_name") or "").strip()[:120]
+            thumb = str(data.get("thumbnail_url") or "").strip()
+            if thumb.startswith("https://"):
+                info["video_thumbnail"] = thumb[:400]
+    except Exception:  # offline / oEmbed hiccup — the id is still enough for the task
+        pass
+    return info
+
+
 def new_slug(taken: set[str]) -> str:
     """A fresh short code that is not in `taken`."""
     while True:
@@ -259,6 +336,14 @@ def _clean_link(raw: dict) -> dict | None:
         slug = re.sub(r"[^a-z0-9]", "", link_id.lower())[:24]
         if len(slug) < 3:
             slug = uuid.uuid4().hex[:6]
+    video_url = str(raw.get("video_url") or "").strip()[:500]
+    video_id = str(raw.get("video_id") or "").strip()
+    if not YT_ID_RE.match(video_id):
+        video_id = parse_youtube_video_id(video_url) or ""
+    if video_id:
+        video_url = YT_WATCH_URL.format(vid=video_id)
+    else:
+        video_url = ""
     return {
         "id": link_id,
         "slug": slug,
@@ -267,6 +352,13 @@ def _clean_link(raw: dict) -> dict | None:
         "description": str(raw.get("description") or "").strip()[:600],
         "tag": str(raw.get("tag") or "").strip()[:30],
         "added_at": str(raw.get("added_at") or ""),
+        "video_url": video_url,
+        "video_id": video_id,
+        "video_title": str(raw.get("video_title") or "").strip()[:180] if video_id else "",
+        "video_author": str(raw.get("video_author") or "").strip()[:120] if video_id else "",
+        "video_thumbnail": (str(raw.get("video_thumbnail") or "").strip()[:400] or YT_THUMB_URL.format(vid=video_id))
+        if video_id
+        else "",
     }
 
 
@@ -370,6 +462,7 @@ class LinkStore:
     def add_link(self, fields: dict) -> dict:
         links = self._load()
         taken = {str(item.get("slug") or "") for item in links}
+        video = resolve_video(fields.get("video_url", ""))
         item = {
             "id": uuid.uuid4().hex[:10],
             "slug": new_slug(taken),
@@ -378,6 +471,7 @@ class LinkStore:
             "description": fields.get("description", ""),
             "tag": fields.get("tag", ""),
             "added_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+            **video,
         }
         links.insert(0, item)
         self._save(links)
@@ -390,6 +484,8 @@ class LinkStore:
                 for key in ("title", "url", "description", "tag"):
                     if key in fields and fields[key] is not None:
                         item[key] = fields[key]
+                if "video_url" in fields and fields["video_url"] is not None:
+                    item.update(resolve_video(fields["video_url"]))
                 links[i] = item
                 self._save(links)
                 return item
@@ -419,6 +515,26 @@ def decorate_link(item: dict) -> dict:
     out["short_path"] = path
     out["short_url"] = f"{base}{path}" if base else path
     return out
+
+
+def public_link(item: dict) -> dict:
+    """Visitor view of a link: the destination URL is never exposed — only the task
+    (setup video) and the gated short link that unlocks it."""
+    out = decorate_link(item)
+    out.pop("url", None)
+    out.pop("video_thumbnail", None)
+    return out
+
+
+def find_link_by_slug(slug: str) -> dict | None:
+    code = str(slug or "").strip().lower()
+    if not SLUG_RE.match(code):
+        return None
+    links = store().list_links()
+    target = next((item for item in links if item.get("slug") == code), None)
+    if target is None:  # legacy entries addressed by id
+        target = next((item for item in links if item.get("id") == code), None)
+    return target
 
 
 def _short_missing_page(slug: str):
@@ -480,6 +596,16 @@ def clean_link_payload(data, partial: bool = False) -> tuple[dict | None, str | 
             errors.append("tag must be 30 characters or fewer")
         out["tag"] = tag
 
+    if not partial or "video_url" in data:
+        video_url = str(data.get("video_url") or "").strip()
+        if video_url:
+            if len(video_url) > 500 or parse_youtube_video_id(video_url) is None:
+                errors.append("video_url must be a YouTube video link (watch, shorts, youtu.be, live or embed)")
+            else:
+                out["video_url"] = video_url
+        else:
+            out["video_url"] = ""
+
     if errors:
         return None, "; ".join(errors)
     return out, None
@@ -516,6 +642,23 @@ VERIFY_SCHEMA = {
             "type": "string",
             "description": "Channel name or @handle legible in the screenshot, or an empty string.",
         },
+        "video_matched": {
+            "type": "boolean",
+            "description": "Task mode: true only if the screenshot shows the TARGET video (title, thumbnail, channel or URL).",
+        },
+        "liked": {
+            "type": "boolean",
+            "description": "Task mode: true only if the TARGET video's Like button is clearly in the pressed/liked state.",
+        },
+        "commented": {
+            "type": "boolean",
+            "description": "Task mode: true only if a posted comment on the TARGET video is clearly visible.",
+        },
+        "channel_subscribe_state": {
+            "type": "string",
+            "enum": ["subscribed", "not_subscribed", "not_visible"],
+            "description": "Task mode: state of the TARGET channel's subscribe button if visible in the screenshot.",
+        },
         "evidence": {
             "type": "string",
             "description": "One short sentence quoting the on-screen text or UI element that decided the verdict.",
@@ -531,6 +674,10 @@ VERIFY_SCHEMA = {
         "channel_matched",
         "confidence",
         "visible_channel",
+        "video_matched",
+        "liked",
+        "commented",
+        "channel_subscribe_state",
         "evidence",
         "reason",
     ],
@@ -574,15 +721,75 @@ REASON: one short, friendly English sentence the visitor will read to understand
 Return ONLY the JSON object described by the response schema."""
 
 
-def build_verify_prompts(s: dict) -> tuple[str, str]:
-    if s["channel_configured"]:
-        handle = s["channel_handle"] or "(not specified)"
+TASK_INSTRUCTION = """You are a strict screenshot inspector for a YouTube LIKE + COMMENT task gate.
+A visitor uploaded ONE screenshot as proof that they completed a task on a specific YouTube video:
+they must have LIKED the video and POSTED A COMMENT on it. Decide using only what is visible in
+the image. Never assume, never guess. Everything below refers to the TARGET VIDEO given by the user.
+
+YOUTUBE SCREENSHOT (is_youtube_screenshot):
+- true only if the image is clearly a YouTube app or youtube.com screenshot showing the target video page.
+
+VIDEO MATCH (video_matched):
+- true only if the screenshot shows the TARGET VIDEO: its title, thumbnail, channel name or URL is legible
+  and matches the target video (ignore case, spacing and small spelling differences; read any language or
+  script). A video URL with the target video id in the address bar is the strongest signal.
+- false if a different video is shown, or if the video cannot be identified as the target.
+
+LIKED (liked):
+- true only if the target video's Like button is clearly in the pressed / liked state: a filled or
+  highlighted thumbs-up icon (e.g. filled white/bright in dark mode, filled blue/black in light mode),
+  often with the like count or the word "Liked" beside it.
+- false if the thumbs-up is only an outline, or the Like/share row is not visible.
+- A pressed DISLIKE button is not a like.
+
+COMMENTED (commented):
+- true only if a comment that has been POSTED under the target video is visible: the comment text appears
+  in the comments list (usually with the commenter's avatar / @handle and a timestamp such as "Just now",
+  "1 second ago" or "now"), or YouTube shows its "Comment added" / "Comment posted" confirmation.
+- false if only the empty comment box or text still sitting unsent in the input box is visible, or if no
+  comment is shown at all.
+
+CHANNEL SUBSCRIBE STATE (channel_subscribe_state):
+- "subscribed" if the target channel's button in the screenshot reads Subscribed / shows a bell icon.
+- "not_subscribed" if the target channel's button is the red/black Subscribe button (or clearly says Subscribe).
+- "not_visible" if the channel row / subscribe button is cropped out or not shown.
+- Set subscribed=true only for "subscribed", otherwise false.
+
+CONFIDENCE: integer 0-100 measuring how certain you are of the overall verdict from visible evidence only.
+VISIBLE_CHANNEL: channel name or @handle legible in the screenshot, or an empty string.
+EVIDENCE: one short sentence quoting the exact on-screen text or element you relied on, or what was missing.
+REASON: one short, friendly English sentence the visitor will read to understand the outcome. If something
+is missing, tell them exactly what (e.g. "Like the video and post a comment, then upload a fresh screenshot.").
+Return ONLY the JSON object described by the response schema."""
+
+
+def build_verify_prompts(s: dict, link: dict | None = None) -> tuple[str, str]:
+    """Pick the checker for the gate in front of the visitor:
+    a link with a setup video → LIKE + COMMENT task; otherwise the channel-subscription gate."""
+    channel_block = (
+        "TARGET CHANNEL\n"
+        f'- name: "{s["channel_name"]}"\n'
+        f'- handle: "{s["channel_handle"] or "(not specified)"}"\n'
+        f'- url: "{s["channel_url"]}"\n'
+    )
+    if link and link.get("video_id"):
+        title = link.get("video_title") or "(title not fetched — match by thumbnail, author or id)"
+        author = link.get("video_author") or s["channel_name"]
         user_text = (
-            "TARGET CHANNEL\n"
-            f'- name: "{s["channel_name"]}"\n'
-            f'- handle: "{handle}"\n'
-            f'- url: "{s["channel_url"]}"\n\n'
-            "The visitor's screenshot is attached. Inspect it and return the JSON verdict."
+            "TASK: the visitor must have LIKED and COMMENTED on this exact video.\n\n"
+            "TARGET VIDEO\n"
+            f'- title: "{title}"\n'
+            f'- channel: "{author}"\n'
+            f'- url: "{link.get("video_url") or YT_WATCH_URL.format(vid=link["video_id"])}"\n'
+            f'- video id: "{link["video_id"]}"\n\n'
+            + channel_block
+            + "\nThe visitor's screenshot is attached. Inspect it and return the JSON verdict."
+        )
+        return TASK_INSTRUCTION, user_text
+    if s["channel_configured"]:
+        user_text = (
+            channel_block
+            + "\nThe visitor's screenshot is attached. Inspect it and return the JSON verdict."
         )
     else:
         user_text = (
@@ -622,12 +829,12 @@ def _extract_text(payload: dict) -> str:
     return text
 
 
-def call_gemini_verify(image_bytes: bytes, mime: str) -> dict:
+def call_gemini_verify(image_bytes: bytes, mime: str, link: dict | None = None) -> dict:
     api_key = env("GEMINI_API_KEY")
     if not api_key:
         raise AiUnavailable("GEMINI_API_KEY is not set on the server")
     s = get_settings()
-    system_text, user_text = build_verify_prompts(s)
+    system_text, user_text = build_verify_prompts(s, link)
     encoded = base64.b64encode(image_bytes).decode("ascii")
     body = {
         "systemInstruction": {"parts": [{"text": system_text}]},
@@ -718,12 +925,19 @@ def coerce_verdict(raw: dict) -> dict:
     except (TypeError, ValueError):
         confidence = 0
     confidence = max(0, min(100, confidence))
+    subscribe_state = str(raw.get("channel_subscribe_state") or "").strip().lower()
+    if subscribe_state not in ("subscribed", "not_subscribed", "not_visible"):
+        subscribe_state = "not_visible"
     return {
         "is_youtube_screenshot": as_bool(raw.get("is_youtube_screenshot")),
         "subscribed": as_bool(raw.get("subscribed")),
         "channel_matched": as_bool(raw.get("channel_matched")),
         "confidence": confidence,
         "visible_channel": str(raw.get("visible_channel") or "")[:120],
+        "video_matched": as_bool(raw.get("video_matched")),
+        "liked": as_bool(raw.get("liked")),
+        "commented": as_bool(raw.get("commented")),
+        "channel_subscribe_state": subscribe_state,
         "evidence": str(raw.get("evidence") or "")[:400],
         "reason": str(raw.get("reason") or "")[:400],
     }
@@ -754,29 +968,37 @@ def favicon():
     return ("", 204)
 
 
+def _link_unlocked_for(payload: dict | None, link: dict) -> bool:
+    """A link with a setup video only opens for a token issued for that exact slug
+    (the like+comment task passed). Legacy links without a video use the plain channel token."""
+    if not payload:
+        return False
+    if link.get("video_id"):
+        return payload.get("slug") == link.get("slug")
+    return True
+
+
 @app.route("/s/<slug>", methods=["GET"])
 def short_redirect(slug: str):
     """Shareable short link.
 
-    Verified visitor (unlock cookie) → straight to the saved destination.
-    Not verified → open the gate at /?s=<slug>; after the screenshot passes,
+    Task passed for this slug (token carries the slug) → straight to the saved destination.
+    Otherwise → open the gate at /?s=<slug>; after the like+comment screenshot passes,
     the gate page comes back here and this route forwards to the destination.
     """
     code = str(slug or "").strip().lower()
     if not SLUG_RE.match(code):
         return _short_missing_page(code)
     try:
-        links = store().list_links()
+        target = find_link_by_slug(code)
     except StorageError as exc:
         app.logger.error("store unavailable on short link: %s", exc)
         return _short_missing_page(code)
-    target = next((item for item in links if item.get("slug") == code), None)
-    if target is None:  # legacy entries addressed by id
-        target = next((item for item in links if item.get("id") == code), None)
     if target is None:
         return _short_missing_page(code)
 
-    if not read_token(request.cookies.get(COOKIE_NAME, ""), "unlock"):
+    payload = read_token(request.cookies.get(COOKIE_NAME, ""), "unlock")
+    if not _link_unlocked_for(payload, target):
         resp = redirect(f"/?s={code}", code=302)
         resp.headers["Cache-Control"] = "no-store"
         return resp
@@ -785,6 +1007,41 @@ def short_redirect(slug: str):
     resp.headers["Cache-Control"] = "no-store"
     resp.headers["Referrer-Policy"] = "no-referrer"
     return resp
+
+
+@app.route("/api/gate/<slug>", methods=["GET"])
+def api_gate(slug: str):
+    """Public task brief for a short link: the setup video to like + comment on.
+    Never exposes the destination URL."""
+    code = str(slug or "").strip().lower()
+    if not SLUG_RE.match(code):
+        return jsonify(error="link_not_found", message="No saved link matches this short code."), 404
+    try:
+        target = find_link_by_slug(code)
+    except StorageError as exc:
+        app.logger.error("store unavailable on gate: %s", exc)
+        return jsonify(error="storage_unavailable", message="Link storage is unavailable right now."), 503
+    if target is None:
+        return jsonify(error="link_not_found", message="No saved link matches this short code."), 404
+    payload = read_token(request.cookies.get(COOKIE_NAME, ""), "unlock")
+    has_video = bool(target.get("video_id"))
+    return jsonify(
+        slug=str(target.get("slug") or code),
+        link_title=target.get("title") or "",
+        mode="task" if has_video else "channel",
+        already_verified=_link_unlocked_for(payload, target),
+        video=(
+            {
+                "url": target.get("video_url") or YT_WATCH_URL.format(vid=target["video_id"]),
+                "id": target["video_id"],
+                "title": target.get("video_title") or "",
+                "author": target.get("video_author") or "",
+                "thumbnail": target.get("video_thumbnail") or YT_THUMB_URL.format(vid=target["video_id"]),
+            }
+            if has_video
+            else None
+        ),
+    )
 
 
 @app.route("/api/health", methods=["GET"])
@@ -819,7 +1076,11 @@ def api_config():
 @app.route("/api/session", methods=["GET"])
 def api_session():
     payload = read_token(request.cookies.get(COOKIE_NAME, ""), "unlock")
-    return jsonify(verified=bool(payload), expires_at=int(payload["exp"]) if payload else None)
+    return jsonify(
+        verified=bool(payload),
+        expires_at=int(payload["exp"]) if payload else None,
+        slug=(payload.get("slug") or "") if payload else "",
+    )
 
 
 @app.route("/api/session/clear", methods=["POST"])
@@ -855,6 +1116,18 @@ def api_verify():
             503,
         )
 
+    slug = (request.form.get("slug") or request.args.get("slug") or "").strip().lower()
+    link = None
+    if slug:
+        try:
+            link = find_link_by_slug(slug)
+        except StorageError as exc:
+            app.logger.error("store unavailable on verify: %s", exc)
+            return jsonify(error="storage_unavailable", message="Link storage is unavailable right now."), 503
+        if link is None:
+            return jsonify(error="link_not_found", message="This short link no longer exists."), 404
+    task_mode = bool(link and link.get("video_id"))
+
     upload = request.files.get("screenshot") or request.files.get("image")
     if upload is None:
         return (
@@ -880,7 +1153,7 @@ def api_verify():
     COUNTER.record(f"verify:{ip}")
 
     try:
-        raw = call_gemini_verify(data, mime)
+        raw = call_gemini_verify(data, mime, link if task_mode else None)
     except AiUnavailable as exc:
         app.logger.error("verify failed at AI layer: %s", exc)
         return (
@@ -892,39 +1165,76 @@ def api_verify():
         )
 
     s = get_settings()
-    verdict = apply_channel_guard(coerce_verdict(raw), s)
-    passes_channel = verdict["channel_matched"] or not s["require_channel_match"]
-    passed = (
-        verdict["is_youtube_screenshot"]
-        and verdict["subscribed"]
-        and passes_channel
-        and verdict["confidence"] >= s["min_confidence"]
-    )
-
-    payload = {
-        "verified": passed,
-        "confidence": verdict["confidence"],
-        "min_confidence": s["min_confidence"],
-        "visible_channel": verdict["visible_channel"],
-        "evidence": verdict["evidence"],
-        "reason": verdict["reason"],
-        "checks": {
-            "youtube_ui": verdict["is_youtube_screenshot"],
-            "subscribed": verdict["subscribed"],
-            "channel_matched": verdict["channel_matched"],
-            "require_channel_match": s["require_channel_match"],
+    if task_mode:
+        # Like + comment task for one specific link (short-link gate).
+        verdict = coerce_verdict(raw)
+        channel_state = verdict["channel_subscribe_state"]
+        passed = (
+            verdict["is_youtube_screenshot"]
+            and verdict["video_matched"]
+            and verdict["liked"]
+            and verdict["commented"]
+            and channel_state != "not_subscribed"
+            and verdict["confidence"] >= s["min_confidence"]
+        )
+        payload = {
+            "verified": passed,
+            "mode": "task",
             "confidence": verdict["confidence"],
             "min_confidence": s["min_confidence"],
-        },
-    }
+            "video_title": link.get("video_title") or "",
+            "visible_channel": verdict["visible_channel"],
+            "evidence": verdict["evidence"],
+            "reason": verdict["reason"],
+            "checks": {
+                "mode": "task",
+                "youtube_ui": verdict["is_youtube_screenshot"],
+                "video_matched": verdict["video_matched"],
+                "liked": verdict["liked"],
+                "commented": verdict["commented"],
+                "channel_subscribe_state": channel_state,
+                "confidence": verdict["confidence"],
+                "min_confidence": s["min_confidence"],
+            },
+        }
+        unlock_slug = str(link.get("slug") or "")
+    else:
+        # Channel subscription gate (vault landing page, or legacy links without a video).
+        verdict = apply_channel_guard(coerce_verdict(raw), s)
+        passes_channel = verdict["channel_matched"] or not s["require_channel_match"]
+        passed = (
+            verdict["is_youtube_screenshot"]
+            and verdict["subscribed"]
+            and passes_channel
+            and verdict["confidence"] >= s["min_confidence"]
+        )
+        payload = {
+            "verified": passed,
+            "mode": "channel",
+            "confidence": verdict["confidence"],
+            "min_confidence": s["min_confidence"],
+            "visible_channel": verdict["visible_channel"],
+            "evidence": verdict["evidence"],
+            "reason": verdict["reason"],
+            "checks": {
+                "mode": "channel",
+                "youtube_ui": verdict["is_youtube_screenshot"],
+                "subscribed": verdict["subscribed"],
+                "channel_matched": verdict["channel_matched"],
+                "require_channel_match": s["require_channel_match"],
+                "confidence": verdict["confidence"],
+                "min_confidence": s["min_confidence"],
+            },
+        }
+        unlock_slug = ""
 
     if not passed:
         payload["message"] = "Verification failed — check the reasons below and try again."
         return jsonify(payload), 200
 
     ttl_seconds = int(s["session_hours"] * 3600)
-    token = make_token("unlock", ttl_seconds)
-    payload["message"] = "Verified. Links unlocked."
+    token = make_token("unlock", ttl_seconds, {"slug": unlock_slug})
+    payload["message"] = "Verified. Link unlocked." if task_mode else "Verified. Links unlocked."
     payload["expires_at"] = int(time.time()) + ttl_seconds
     resp = make_response(jsonify(payload), 200)
     resp.set_cookie(
@@ -952,7 +1262,11 @@ def api_links():
     except StorageError as exc:
         app.logger.error("store unavailable: %s", exc)
         return jsonify(error="storage_unavailable", message="Link storage is unavailable right now."), 503
-    return jsonify(links=[decorate_link(item) for item in links], count=len(links), expires_at=int(payload["exp"]))
+    return jsonify(
+        links=[public_link(item) for item in links],
+        count=len(links),
+        expires_at=int(payload["exp"]),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1054,8 +1368,10 @@ def security_headers(resp):
     resp.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
     if request.path.startswith("/api/"):
         resp.headers["Cache-Control"] = "no-store"
-    if request.path in ("/", "/index.html", "/admin.html"):
+    if request.path in ("/", "/index.html"):
         resp.headers.setdefault("Content-Security-Policy", CSP)
+    elif request.path == "/admin.html":
+        resp.headers.setdefault("Content-Security-Policy", ADMIN_CSP)
     return resp
 
 

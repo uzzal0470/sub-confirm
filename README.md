@@ -1,9 +1,10 @@
 # Uzzal X Cheats 🔐
 
-একটা **subscription-gated link vault**। মালিক (আপনি) admin panel থেকে link save করেন।
-যে কেউ link নিতে চাইলে আগে আপনার YouTube channel-এ **subscribe করার screenshot** upload করবে —
-Google AI Studio-র **Gemini API** সেই screenshot দেখে confirm করবে (YouTube screenshot? subscribed state?
-channel match? confidence?)। পাস করলে links unlock, না করলে reason সহ fail।
+একটা **task-gated link vault**। মালিক (আপনি) admin panel থেকে link save করেন — প্রতিটা link-এর সাথে একটা
+**setup video** (YouTube link) যুক্ত থাকে। যে কেউ link নিতে চাইলে আগে সেই ভিডিওতে **Like + Comment** করে
+এবং সেই ভিডিও পেজের screenshot upload করে — Google AI Studio-র **Gemini API** দেখে confirm করে
+(YouTube screenshot? target video? liked? comment posted? confidence?)। পাস করলে link খোলে, না করলে
+reason সহ fail। setup video না থাকলে পুরোনো **channel subscription** gate-ই চলে।
 
 - **Backend:** Python + Flask (Vercel-এ zero-config Python runtime, root `app.py`)
 - **Frontend:** vanilla HTML/CSS/JS + **three.js 3D scene** (CDN থেকে, কোনো build step নেই)
@@ -36,7 +37,7 @@ Website/
 │     ├─ scene.js          # three.js 3D backdrop (crystal core, rings, nodes, particles)
 │     ├─ app.js            # visitor flow: upload → compress → verify → unlock → render
 │     └─ admin.js          # owner flow: token login → add/edit/delete links
-└─ tests/test_app.py       # ৩৫টি in-process smoke test (fake Gemini verdict)
+└─ tests/test_app.py       # ৪১টি in-process smoke test (fake Gemini verdict)
 ```
 
 ---
@@ -90,8 +91,9 @@ py -c "import secrets; print(secrets.token_urlsafe(48))"
 
 API call হয় এখানে: `POST https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent`
 header `x-goog-api-key`, body-তে screenshot (`inlineData`) + strict system instruction +
-`responseSchema` — তাই model সবসময় JSON-ই ফেরত দেয়:
-`{is_youtube_screenshot, subscribed, channel_matched, confidence, visible_channel, evidence, reason}`।
+`responseSchema` — তাই model সবসময় JSON-ই ফেরত দেয়।
+Channel gate verdict: `{is_youtube_screenshot, subscribed, channel_matched, confidence, visible_channel, evidence, reason}`।
+Task gate verdict (setup video): উপরের সাথে `video_matched, liked, commented, channel_subscribe_state`।
 
 > AI Studio-র free tier-এ per-minute/per-day limit আছে। বেশি ভিজিটর এলে billing enable করতে হবে।
 
@@ -105,6 +107,11 @@ header `x-goog-api-key`, body-তে screenshot (`inlineData`) + strict system i
 `ADMIN_TOKEN` দিয়ে Connect → link add / edit / delete। URL অবশ্যই `http://` বা `https://` দিয়ে শুরু হবে
 (না দিলে panel নিজেই `https://` যোগ করে)। Sample link দুটো Delete করে আপনার আসল link বসান।
 
+প্রতিটা link-এর জন্য **Setup video URL (YouTube)** ফিল্ডে সেই ভিডিওর লিংক দিন
+(`youtube.com/watch?v=…`, `youtu.be/…`, `youtube.com/shorts/…` — সব চলবে)। এটা required:
+visitor को এই ভিডিওতে Like + Comment করে screenshot দিতে হবে। Video-র title/author/thumbnail
+server নিজে YouTube oEmbed থেকে এনে save করে (offline হলেও video id দিয়েই check হয়)।
+
 ### Short link (share করার জন্য)
 
 প্রতিটা link save করলে তার একটা **short link** তৈরি হয়: `https://<your-project>.vercel.app/s/<6-char-code>`
@@ -113,12 +120,16 @@ short link আর **Copy** বাটন থাকে; add করার পর no
 
 Flow:
 1. কেউ short link-এ click করে (Telegram/WhatsApp/anywhere থেকে share করা)।
-2. **আগে unlock করা না থাকলে** → gate page খোলে (`/?s=<code>`) — উপরে notice: "A shared link is waiting…" —
-   subscribe screenshot দিয়ে verify করে।
-3. Verify পাস হলে → আবার `/s/<code>`-এ ফেরত → server visitor-কে আসল URL-এ **302 redirect** করে।
-4. যার unlock cookie আছে (ইতিমধ্যে verify করা) → short link click করলেই **সাথে সাথে** আসল URL-এ redirect।
-5. ভুল/ডিলিট হওয়া code → "Link not found" page। কোনো অবস্থাতেই cookie ছাড়া আসল URL leak হয় না
-   (`/s/<code>` কখনো target URL response-এ দেখায় না, শুধু redirect করে)।
+2. **এই link-এর task এখনো pass না করা থাকলে** → gate page খোলে (`/?s=<code>`) — উপরে link-এর
+   **setup video card** (thumbnail, title, "Open video on YouTube" বাটন) আর ৪টা step দেখায়:
+   Like → Comment → screenshot (liked thumbs-up + posted comment) → upload।
+3. Screenshot upload করলে `POST /api/verify` (সাথে `slug`) — Gemini চেক করে video match, liked,
+   commented, subscribe state (red Subscribe button থাকলে fail)। পাস হলে এই slug-এর জন্য signed
+   token (cookie-তে) সেট হয় → আবার `/s/<code>` → আসল URL-এ **302 redirect**।
+4. Task token শুধু ওই নির্দিষ্ট link-এর জন্য খোলে — অন্য link-এর নিজের video task আলাদা pass করতে হবে।
+   পুরোনো (video নেই) link-এর ক্ষেত্রে সাধারণ subscription cookie-ই যথেষ্ট।
+5. ভুল/ডিলিট হওয়া code → "Link not found" page। `/api/links` বা `/api/gate/<slug>` কখনো destination URL
+   দেখায় না — আসল URL শুধু passed visitor-এর 302 redirect-এ বের হয়।
 
 URL নিজে থেকে ডোমেইন বোঝে (`request.host_url`) — আলাদা কিছু config লাগে না। চাইলে `PUBLIC_BASE_URL`
 env দিয়ে short URL-এর base ঠিক করা যায় (যেমন custom domain: `https://links.example.com`)।
@@ -179,14 +190,19 @@ DEFAULT_LINKS_JSON=[{"title":"My link","url":"https://example.com","description"
 ## 6) Verification flow (কীভাবে কাজ করে)
 
 ```
-Visitor → screenshot upload (browser-এ auto-compress: max 1400px JPEG q0.9, ~<1.5 MB)
-   → POST /api/verify (multipart "screenshot")
+Short link /s/<code> → task pass করা নেই? → /?s=<code> (gate page + setup video card)
+   → screenshot upload (browser-এ auto-compress: max 1400px JPEG q0.9, ~<1.5 MB)
+   → POST /api/verify (multipart "screenshot" + "slug")
        • rate limit: 8 attempt / 10 min / IP
        • magic bytes check: JPEG / PNG / WebP only, max 4 MB
-       • Gemini generateContent → structured verdict
-       • pass = youtube_ui && subscribed && (channel_matched || match-check off) && confidence >= MIN_CONFIDENCE
-   → pass: HMAC-signed cookie "vault_pass" (HttpOnly, Secure, SameSite=Lax, SESSION_HOURS)
-   → GET /api/links → link list
+       • link-এ video_id থাকলে → Gemini task verdict:
+         pass = youtube_ui && video_matched && liked && commented
+                && channel_subscribe_state != "not_subscribed" && confidence >= MIN_CONFIDENCE
+       • video_id না থাকলে → channel verdict:
+         pass = youtube_ui && subscribed && (channel_matched || match-check off) && confidence >= MIN_CONFIDENCE
+   → pass: HMAC-signed cookie "vault_pass" (HttpOnly, Secure, SameSite=Lax, SESSION_HOURS,
+     task link হলে token-এ সেই slug baked)
+   → /s/<code> আবার hit → 302 destination URL
 ```
 
 - **অন্য channel-এর screenshot চলবে না:** target locked `@uzzalxcheats`-এ (`REQUIRE_CHANNEL_MATCH=1`)। Screenshot-এ অন্য কোনো `@handle` দেখা গেলে server নিজেই `channel_matched=false` করে দেয় (Gemini ভুল করলেও), আর prompt-এও স্পষ্ট বলা আছে অন্য channel-এর "Subscribed" বাটন গ্রহণযোগ্য না।
@@ -224,13 +240,14 @@ Visitor → screenshot upload (browser-এ auto-compress: max 1400px JPEG q0.9, 
 | GET | `/api/config` | — | public config (channel, limits, ai/storage status) |
 | GET | `/api/session` | cookie | `{verified, expires_at}` |
 | POST | `/api/session/clear` | — | clears unlock cookie |
-| POST | `/api/verify` | — | multipart `screenshot` → verdict JSON অথবা error |
-| GET | `/api/links` | unlock cookie | `{links[], count, expires_at}` — প্রতিটা link-এ `slug`, `short_path`, `short_url` |
-| GET | `/api/admin/links` | `X-Admin-Token` | all links (short URL সহ) |
-| POST | `/api/admin/links` | `X-Admin-Token` | `{title, url, description?, tag?}` → 201, নতুন `slug` + `short_url` সহ |
-| PUT | `/api/admin/links/<id>` | `X-Admin-Token` | partial update |
+| POST | `/api/verify` | — | multipart `screenshot` (+ optional `slug`) → verdict JSON অথবা error |
+| GET | `/api/links` | unlock cookie | `{links[], count, expires_at}` — প্রতিটা link-এ `slug`, `short_path`, `short_url`, `video_id/video_url/video_title`; destination `url` কখনো থাকে না |
+| GET | `/api/gate/<slug>` | — | link-এর task brief: `{mode: "task"|"channel", already_verified, video: {url,id,title,author,thumbnail}}` — destination URL নেই |
+| GET | `/api/admin/links` | `X-Admin-Token` | all links (destination URL + short URL সহ) |
+| POST | `/api/admin/links` | `X-Admin-Token` | `{title, url, video_url?, description?, tag?}` → 201, নতুন `slug` + `short_url` সহ |
+| PUT | `/api/admin/links/<id>` | `X-Admin-Token` | partial update (including `video_url`) |
 | DELETE | `/api/admin/links/<id>` | `X-Admin-Token` | delete |
-| GET | `/s/<slug>` | unlock cookie (redirect-এর জন্য) | verified → 302 target URL; না হলে 302 `/?s=<slug>`; অজানা code → 404 page |
+| GET | `/s/<slug>` | unlock cookie (redirect-এর জন্য) | task pass → 302 target URL; না হলে 302 `/?s=<slug>`; অজানা code → 404 page |
 | GET | `/api/health` | — | `{ok, time}` |
 
 ---

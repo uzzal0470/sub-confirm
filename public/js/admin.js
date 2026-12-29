@@ -25,6 +25,7 @@
     titleInput: $('titleInput'),
     tagInput: $('tagInput'),
     urlInput: $('urlInput'),
+    videoUrlInput: $('videoUrlInput'),
     descInput: $('descInput'),
     saveBtn: $('saveBtn'),
     cancelEditBtn: $('cancelEditBtn'),
@@ -214,6 +215,20 @@
       shortRow.append(copyBtn);
       main.append(shortRow);
 
+      // like + comment task video (visitors must complete this before the short link redirects)
+      if (link.video_id) {
+        const taskRow = el('p', 'meta');
+        taskRow.append(document.createTextNode('task: like + comment on '));
+        const vlink = el('a', 'url', link.video_title || link.video_url);
+        vlink.href = link.video_url;
+        vlink.target = '_blank';
+        vlink.rel = 'noopener noreferrer';
+        taskRow.append(vlink);
+        main.append(taskRow);
+      } else {
+        main.append(el('p', 'meta', 'task: channel subscription only — no setup video set'));
+      }
+
       const metaBits = [];
       if (link.tag) metaBits.push(`#${link.tag}`);
       if (link.added_at) metaBits.push(`added ${formatDate(link.added_at)}`);
@@ -255,6 +270,7 @@
     els.titleInput.value = link.title || '';
     els.tagInput.value = link.tag || '';
     els.urlInput.value = link.url || '';
+    els.videoUrlInput.value = link.video_url || '';
     els.descInput.value = link.description || '';
     els.formTitle.textContent = 'Edit link';
     els.saveBtn.textContent = 'Update link';
@@ -287,6 +303,7 @@
     const payload = {
       title: els.titleInput.value.trim(),
       url: normalizeUrl(els.urlInput.value),
+      video_url: normalizeUrl(els.videoUrlInput.value),
       description: els.descInput.value.trim(),
       tag: els.tagInput.value.trim(),
     };
@@ -299,6 +316,16 @@
     if (!/^https?:\/\/[^\s]+$/i.test(payload.url)) {
       setNote(els.formNote, 'URL must look like https://example.com/…', 'bad');
       els.urlInput.focus();
+      return;
+    }
+    if (!payload.video_url) {
+      setNote(els.formNote, 'Setup video URL is required — visitors must like and comment on it.', 'bad');
+      els.videoUrlInput.focus();
+      return;
+    }
+    if (!/(youtube\.com\/(watch|shorts|live|embed)|youtu\.be\/)/i.test(payload.video_url)) {
+      setNote(els.formNote, 'Setup video URL must be a YouTube video link (youtube.com/watch?v=…, youtu.be/…, shorts).', 'bad');
+      els.videoUrlInput.focus();
       return;
     }
 

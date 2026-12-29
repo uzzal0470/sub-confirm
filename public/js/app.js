@@ -17,6 +17,11 @@
     chHandle: $('chHandle'),
     chLink: $('chLink'),
     shortNotice: $('shortNotice'),
+    taskPanel: $('taskPanel'),
+    taskThumb: $('taskThumb'),
+    taskTitle: $('taskTitle'),
+    taskAuthor: $('taskAuthor'),
+    taskOpen: $('taskOpen'),
     serverWarn: $('serverWarn'),
     verifyForm: $('verifyForm'),
     dropzone: $('dropzone'),
@@ -45,6 +50,9 @@
     busy: false,
     // /?s=<slug> — a shared short link sent the visitor here; after verify we go back to /s/<slug>
     pendingShort: (new URLSearchParams(window.location.search).get('s') || '').replace(/[^a-z0-9]/gi, '').toLowerCase(),
+    gate: null,
+    redirecting: false,
+    gateMissing: false,
   };
 
   const finePointer = window.matchMedia('(hover: hover) and (pointer: fine)').matches;
@@ -124,6 +132,57 @@
   function showServerWarn(text) {
     els.serverWarn.textContent = text;
     els.serverWarn.hidden = false;
+  }
+
+  // ------------------------------------------------------------------ short-link gate task
+
+  async function loadGate() {
+    if (!state.pendingShort) return;
+    let res;
+    let body = null;
+    try {
+      ({ res, body } = await api(`/api/gate/${encodeURIComponent(state.pendingShort)}`));
+    } catch {
+      showShortNotice('Could not reach the server to load this link’s task. Reload the page.');
+      return;
+    }
+    if (res.status === 404 || !body) {
+      state.gateMissing = true;
+      els.verifyBtn.disabled = true;
+      showShortNotice('This link is no longer available — the code may be mistyped or the link was deleted.');
+      return;
+    }
+    if (!res.ok) {
+      showShortNotice(body.message || 'Could not load this link’s task right now. Reload the page.');
+      return;
+    }
+    state.gate = body;
+    if (body.already_verified) {
+      state.redirecting = true;
+      window.location.replace(`/s/${encodeURIComponent(state.pendingShort)}`);
+      return;
+    }
+    if (body.video) renderTask(body.video, body.link_title);
+    else showShortNotice('🔗 A shared link is waiting — verify your subscription below and it opens automatically.');
+  }
+
+  function showShortNotice(text) {
+    els.shortNotice.textContent = text;
+    els.shortNotice.hidden = false;
+  }
+
+  function renderTask(video, linkTitle) {
+    els.taskThumb.src = video.thumbnail || '';
+    els.taskThumb.alt = video.title ? `Thumbnail of ${video.title}` : 'Video thumbnail';
+    els.taskTitle.textContent = video.title || 'Setup video';
+    els.taskAuthor.textContent = video.author || (linkTitle ? `Link: ${linkTitle}` : '');
+    els.taskOpen.href = video.url || '#';
+    els.taskPanel.hidden = false;
+    els.shortNotice.hidden = true;
+    document.body.classList.add('task-mode');
+    els.verifyBtn.innerHTML = 'Verify like + comment &amp; unlock <span aria-hidden="true">→</span>';
+    const heading = document.querySelector('#verify .section-title');
+    if (heading) heading.textContent = 'Like it. Comment on it. Screenshot it.';
   }
 
   // ------------------------------------------------------------------ picking a screenshot
@@ -221,13 +280,26 @@
     const rows = [];
 
     rows.push({ state: c.youtube_ui ? 'yes' : 'no', label: 'Screenshot is from YouTube' });
-    rows.push({ state: c.subscribed ? 'yes' : 'no', label: 'Subscribed state is clearly visible' });
 
-    if (c.require_channel_match) {
-      const channelName = state.config?.channel?.name || 'the channel';
-      rows.push({ state: c.channel_matched ? 'yes' : 'no', label: `Channel matches ${channelName}` });
+    if (c.mode === 'task') {
+      rows.push({ state: c.video_matched ? 'yes' : 'no', label: `Screenshot shows the video: ${body.video_title || 'target video'}` });
+      rows.push({ state: c.liked ? 'yes' : 'no', label: 'Like button is pressed (liked)' });
+      rows.push({ state: c.commented ? 'yes' : 'no', label: 'Your comment is posted under the video' });
+      if (c.channel_subscribe_state === 'subscribed') {
+        rows.push({ state: 'yes', label: 'Channel shows Subscribed' });
+      } else if (c.channel_subscribe_state === 'not_subscribed') {
+        rows.push({ state: 'no', label: 'Channel is not subscribed — press Subscribe first' });
+      } else {
+        rows.push({ state: 'skip', label: 'Subscribe button not visible in the screenshot' });
+      }
     } else {
-      rows.push({ state: 'skip', label: 'Channel match check is switched off on the server' });
+      rows.push({ state: c.subscribed ? 'yes' : 'no', label: 'Subscribed state is clearly visible' });
+      if (c.require_channel_match) {
+        const channelName = state.config?.channel?.name || 'the channel';
+        rows.push({ state: c.channel_matched ? 'yes' : 'no', label: `Channel matches ${channelName}` });
+      } else {
+        rows.push({ state: 'skip', label: 'Channel match check is switched off on the server' });
+      }
     }
 
     const conf = Number(c.confidence ?? body.confidence ?? 0);
@@ -269,6 +341,7 @@
 
       const form = new FormData();
       form.append('screenshot', blob, 'subscription-proof.jpg');
+      if (state.pendingShort) form.append('slug', state.pendingShort);
 
       const { res, body } = await api('/api/verify', { method: 'POST', body: form });
 
@@ -393,17 +466,18 @@
 
       const top = el('div', 'link-card-top');
       top.append(el('span', 'chip', link.tag || 'link'));
-      top.append(el('span', 'link-host', safeHost(link.url)));
+      top.append(el('span', 'link-host', link.video_id ? 'task: like + comment' : 'task: subscribed'));
 
       const title = el('h3', '', link.title || 'Untitled link');
       card.append(top, title);
 
       if (link.description) card.append(el('p', 'link-desc', link.description));
+      if (link.video_title) card.append(el('p', 'link-desc', `Video task: ${link.video_title}`));
 
+      // The destination URL is never sent to visitors before the task passes —
+      // this opens the short link, which runs the like + comment gate first.
       const open = el('a', 'link-open', 'Open link');
-      open.href = link.url;
-      open.target = '_blank';
-      open.rel = 'noopener noreferrer';
+      open.href = link.short_path || link.short_url || '#';
       card.append(open);
 
       attachTilt(card);
@@ -543,27 +617,20 @@
 
     await loadConfig();
 
-    if (state.pendingShort) {
-      els.shortNotice.textContent = '🔗 A shared link is waiting — verify your subscription below and it opens automatically.';
-      els.shortNotice.hidden = false;
-    }
+    if (state.pendingShort) await loadGate();
+    if (state.redirecting) return;
 
-    // Returning visitor with a valid unlock cookie: open the vault quietly,
-    // or continue straight to the shared short link they came for.
+    // Returning visitor with a valid unlock cookie: open the vault quietly.
     try {
       const { res, body } = await api('/api/session');
-      if (res.ok && body && body.verified) {
-        if (state.pendingShort) {
-          window.location.replace(`/s/${encodeURIComponent(state.pendingShort)}`);
-          return;
-        }
+      if (res.ok && body && body.verified && !state.redirecting) {
         await unlock(true);
       }
     } catch {
       /* offline or first paint — vault stays locked */
     }
 
-    if (state.pendingShort && !state.verified) {
+    if (state.pendingShort && !state.verified && !state.gateMissing) {
       const verify = $('verify');
       if (verify) verify.scrollIntoView({ behavior: 'auto', block: 'start' });
     }
