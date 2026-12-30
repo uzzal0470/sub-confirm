@@ -498,11 +498,14 @@ class VaultTests(unittest.TestCase):
         self.assertEqual(res.status_code, 302)
         self.assertEqual(res.headers["Location"], f"/?s={slug}")
 
-        # missing like → fails, no cookie
+        # missing like → fails, no cookie, and the destination URL never appears in the failure
         with mock.patch.object(vault, "call_gemini_verify", return_value=dict(self.TASK_VERDICT, liked=False)) as gem:
             res = self.upload(slug=slug)
         self.assertFalse(res.get_json()["verified"])
         self.assertEqual(res.get_json()["mode"], "task")
+        self.assertNotIn("target_url", res.get_json())
+        self.assertNotIn("details", res.get_json())
+        self.assertNotIn("https://example.com/reward", res.get_data(as_text=True))
         self.assertNotIn("vault_pass", res.headers.get("Set-Cookie", ""))
         self.assertIsNotNone(gem.call_args.args[2])  # target link passed to the AI checker
 
@@ -534,10 +537,15 @@ class VaultTests(unittest.TestCase):
         self.assertEqual(body["checks"]["commented"], True)
         self.assertEqual(body["target_url"], "https://example.com/reward")
 
-        # gate brief now reveals the destination; /api/links shows only this link
+        # gate brief now reveals the destination + link details; /api/links shows only this link
         brief = self.client.get(f"/api/gate/{slug}").get_json()
         self.assertTrue(brief["already_verified"])
         self.assertEqual(brief["target_url"], "https://example.com/reward")
+        self.assertEqual(brief["details"]["description"], "seeded")
+        self.assertEqual(brief["details"]["url"], "https://example.com/reward")
+        self.assertEqual(brief["details"]["video"]["id"], "dQw4w9WgXcQ")
+        self.assertEqual(body["details"]["description"], "seeded")
+        self.assertEqual(body["details"]["video"]["id"], "dQw4w9WgXcQ")
         listed = self.client.get("/api/links").get_json()["links"]
         self.assertEqual([l["slug"] for l in listed], [slug])
 

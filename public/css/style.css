@@ -1420,6 +1420,48 @@ textarea {
   margin-bottom: 6px;
 }
 
+.reveal-video {
+  max-width: 620px;
+  margin: 6px auto 14px;
+  padding: 12px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: rgba(8, 11, 28, 0.45);
+  text-align: left;
+}
+
+.reveal-video-label {
+  margin: 0 0 4px;
+  font-size: 0.66rem;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.reveal-video-link {
+  display: inline-block;
+  margin-top: 6px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--cyan);
+  text-decoration: none;
+}
+
+.reveal-video-link:hover {
+  text-decoration: underline;
+}
+
+.reveal-desc {
+  max-width: 680px;
+  margin: 8px auto 0;
+  font-size: 0.92rem;
+  line-height: 1.55;
+  color: #cdd6ff;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
 .reveal-url {
   margin: 12px auto 18px;
   max-width: 720px;

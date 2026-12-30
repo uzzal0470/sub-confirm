@@ -526,6 +526,27 @@ def public_link(item: dict) -> dict:
     return out
 
 
+def reveal_details(target: dict) -> dict:
+    """Full view shown ONLY after a visitor passes the task for this exact link:
+    destination URL, description, tag and the setup video task."""
+    video = None
+    if target.get("video_id"):
+        vid = target["video_id"]
+        video = {
+            "url": target.get("video_url") or YT_WATCH_URL.format(vid=vid),
+            "id": vid,
+            "title": target.get("video_title") or "",
+            "author": target.get("video_author") or "",
+            "thumbnail": target.get("video_thumbnail") or YT_THUMB_URL.format(vid=vid),
+        }
+    return {
+        "url": target.get("url") or "",
+        "description": target.get("description") or "",
+        "tag": target.get("tag") or "",
+        "video": video,
+    }
+
+
 def find_link_by_slug(slug: str) -> dict | None:
     code = str(slug or "").strip().lower()
     if not SLUG_RE.match(code):
@@ -1043,9 +1064,10 @@ def api_gate(slug: str):
             else None
         ),
     )
-    # The destination URL is revealed only after this exact link's task has passed.
+    # Destination URL + link details are revealed only after this exact link's task passed.
     if already_verified:
         body["target_url"] = target.get("url") or ""
+        body["details"] = reveal_details(target)
     return jsonify(body)
 
 
@@ -1203,9 +1225,8 @@ def api_verify():
             },
         }
         unlock_slug = str(link.get("slug") or "")
-        payload["link_title"] = link.get("title") or ""
         if link:
-            payload["target_url"] = link.get("url") or ""
+            payload["link_title"] = link.get("title") or ""
     else:
         # Channel subscription gate (vault landing page, or legacy links without a video).
         verdict = apply_channel_guard(coerce_verdict(raw), s)
@@ -1237,11 +1258,15 @@ def api_verify():
         unlock_slug = str(link.get("slug") or "") if link else ""
         if link:
             payload["link_title"] = link.get("title") or ""
-            payload["target_url"] = link.get("url") or ""
 
     if not passed:
         payload["message"] = "Verification failed — check the reasons below and try again."
         return jsonify(payload), 200
+
+    # Destination URL + full link details only after the task/channel gate passed.
+    if link:
+        payload["target_url"] = link.get("url") or ""
+        payload["details"] = reveal_details(link)
 
     ttl_seconds = int(s["session_hours"] * 3600)
     token = make_token("unlock", ttl_seconds, {"slug": unlock_slug})

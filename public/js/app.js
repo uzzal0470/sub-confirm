@@ -38,6 +38,12 @@
     vaultLockedText: $('vaultLockedText'),
     linkReveal: $('linkReveal'),
     revealTitle: $('revealTitle'),
+    revealVideo: $('revealVideo'),
+    revealVideoThumb: $('revealVideoThumb'),
+    revealVideoTitle: $('revealVideoTitle'),
+    revealVideoAuthor: $('revealVideoAuthor'),
+    revealVideoLink: $('revealVideoLink'),
+    revealDescription: $('revealDescription'),
     revealUrl: $('revealUrl'),
     revealOpen: $('revealOpen'),
     revealCopy: $('revealCopy'),
@@ -165,7 +171,7 @@
       state.verified = true;
       showShortNotice('✅ You already completed this link’s task — your link stays unlocked below.');
       els.verifyForm.hidden = true;
-      if (body.target_url) revealLink(body.target_url, body.link_title);
+      if (body.target_url) revealLink(body.target_url, body.link_title, body.details);
       return;
     }
     if (body.video) renderTask(body.video, body.link_title);
@@ -365,7 +371,11 @@
         state.verified = true;
         showStatus('success', 'Verified — your link is unlocked.', body.reason || 'Task confirmed.', body);
         if (state.pendingShort) {
-          revealLink(body.target_url || '', body.link_title || state.gate?.link_title || '');
+          revealLink(
+            body.target_url || '',
+            body.link_title || state.gate?.link_title || '',
+            body.details || null
+          );
         } else {
           showStatus('error', 'No link selected.', 'Open a short link shared by the owner to unlock its link.');
         }
@@ -407,12 +417,37 @@
 
   // ------------------------------------------------------------------ unlocked link reveal
 
-  function revealLink(url, title) {
+  function revealLink(url, title, details) {
     if (!url) return;
+    const info = details || {};
     els.vaultLocked.hidden = true;
     els.linkReveal.hidden = false;
     els.vaultTitle.textContent = 'Task complete — your link is ready.';
     els.revealTitle.textContent = title ? `Unlocked: ${title}` : 'Your link is unlocked';
+
+    // Description from the owner (shown only after the task passed).
+    const desc = (info.description || '').trim();
+    if (desc) {
+      els.revealDescription.textContent = desc;
+      els.revealDescription.hidden = false;
+    } else {
+      els.revealDescription.textContent = '';
+      els.revealDescription.hidden = true;
+    }
+
+    // Setup video the visitor completed the task on.
+    const video = info.video;
+    if (video && video.url) {
+      els.revealVideoThumb.src = video.thumbnail || '';
+      els.revealVideoThumb.alt = video.title ? `Thumbnail of ${video.title}` : 'Setup video thumbnail';
+      els.revealVideoTitle.textContent = video.title || 'Setup video';
+      els.revealVideoAuthor.textContent = video.author || '';
+      els.revealVideoLink.href = video.url;
+      els.revealVideo.hidden = false;
+    } else {
+      els.revealVideo.hidden = true;
+    }
+
     els.revealUrl.textContent = url;
     els.revealOpen.href = url;
     els.revealNote.textContent = 'This link is revealed only on this page after its task passed.';
