@@ -450,7 +450,19 @@
 
     els.revealUrl.textContent = url;
     els.revealOpen.href = url;
-    els.revealNote.textContent = 'This link is revealed only on this page after its task passed.';
+    // Label the button as a file download; use the URL's filename when there is one.
+    let fileName = '';
+    try {
+      const parsed = new URL(url, window.location.origin);
+      const seg = parsed.pathname.split('/').filter(Boolean).pop() || '';
+      if (/\.[a-z0-9]{2,8}$/i.test(seg)) fileName = decodeURIComponent(seg);
+    } catch {
+      /* non-standard URL — keep generic label */
+    }
+    if (fileName) els.revealOpen.setAttribute('download', fileName);
+    else els.revealOpen.removeAttribute('download');
+    els.revealOpen.textContent = fileName ? `⤓ Download ${fileName}` : '⤓ Download file';
+    els.revealNote.textContent = 'This download link is revealed only on this page after its task passed.';
     document.body.classList.add('unlocked');
     window.dispatchEvent(new CustomEvent('vault:unlocked'));
     const vault = $('vault');
